@@ -31,9 +31,10 @@ jobs:
         env:
           GSHEET_ID: ${{ secrets.GSHEET_ID }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-          # Optional AI matching: stays OFF unless BOTH of these are set in the repo settings
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Optional AI matching (any OpenAI-compatible provider): OFF unless all three are set
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
           AI_MODEL: ${{ vars.AI_MODEL }}
+          AI_BASE_URL: ${{ vars.AI_BASE_URL }}
         run: xvfb-run -a python erph_bot.py
 
       - name: Upload screenshots (if any)
