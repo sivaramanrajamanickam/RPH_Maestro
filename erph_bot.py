@@ -1,4 +1,5 @@
 import os
+import random
 import re
 import sys
 import time
@@ -829,7 +830,66 @@ def start_next_rph(page):
     raise RuntimeError(f"Could not start the next RPH. Last error: {last_error}")
 
 
+def pick_any_option(page, testid, wanted, field_name, notes):
+    """Last resort for a dropdown: choose the closest option, or a random one if nothing is similar."""
+    wanted = clean(wanted)
+    close_popup(page)
+    opener = page.get_by_test_id(testid).first
+    opener.wait_for(state="visible", timeout=10000)
+    click_fast(opener)
+    pause(page, 400)
+    popup = get_popup(page)
+    root = popup if popup else page
+    options = collect_visible_option_buttons(root)
+    if not options:
+        close_popup(page)
+        raise RuntimeError(f"{field_name}: the dropdown has no options to pick from.")
+
+    chosen, best_score = None, 0.0
+    if wanted:
+        for item in options:
+            score = token_score(wanted, item["desc"] or item["norm"])
+            if score > best_score:
+                chosen, best_score = item, score
+    if chosen is not None:
+        how = f"closest match {best_score:.0%}"
+    else:
+        chosen = random.choice(options)
+        how = "random, nothing similar" if wanted else "random, sheet cell was empty"
+
+    click_fast(chosen["button"], timeout=4000)
+    pause(page, 350)
+    close_popup(page)
+    note = f"{field_name}: {wanted or '(empty)'!r} -> {chosen['raw']!r} ({how})"
+    notes.append(note)
+    log(f"AUTO-PICKED {note}")
+    return True
+
+
+def select_with_fallback(page, testid, value, field_name, notes, optional=False):
+    """Normal selection first; if the cell is empty or has no match, auto-pick from the dropdown.
+    optional=True leaves an empty cell empty (used for SK2 / SP2)."""
+    value = clean(value)
+    if not value and optional:
+        return True
+    if value:
+        try:
+            return select_list_option(page, testid, value, allow_search=True)
+        except Exception:
+            log(f"{field_name}: no match for {value!r}; picking the closest option instead.")
+    return pick_any_option(page, testid, value, field_name, notes)
+
+
+def select_topic_with_fallback(page, topic_value, sk_value, notes):
+    try:
+        return select_topic_with_sk_fallback(page, topic_value, sk_value)
+    except Exception:
+        log(f"Topic: no match for {clean(topic_value)!r}; picking the closest option instead.")
+        return pick_any_option(page, "Tema/Bidang/Tajuk-list-select", topic_value, "Topic", notes)
+
+
 def fill_erph_form(page, timetable, lesson):
+    notes = []  # records every value the bot had to choose on its own
     close_popup(page)
     log(f"Filling SlotID={clean(timetable.get('SlotID'))}")
 
@@ -847,20 +907,14 @@ def fill_erph_form(page, timetable, lesson):
     # English uses the special fast and PPKI-safe selector.
     select_subject(page, lesson.get("Subject", "English"))
 
-    select_topic_with_sk_fallback(page, lesson.get("Topic"), lesson.get("SK"))
+    select_topic_with_fallback(page, lesson.get("Topic"), lesson.get("SK"), notes)
 
-    sk1 = clean(lesson.get("SK"))
-    sp1 = clean(lesson.get("SP"))
-    sk2 = clean(lesson.get("SK2"))
-    sp2 = clean(lesson.get("SP2"))
-    if sk1:
-        select_list_option(page, "SK-list-select", sk1, allow_search=True)
-    if sp1:
-        select_sp(page, sp1, "SP-list-select", "SP")
-    if sk2:
-        select_list_option(page, "SK2-list-select", sk2, allow_search=True)
-    if sp2:
-        select_sp(page, sp2, "SP2-list-select", "SP2")
+    # Topic, SK and SP are always filled (auto-picked if blank or unmatched).
+    # SK2 and SP2 may stay empty; if they have a value that does not match, the closest is used.
+    select_with_fallback(page, "SK-list-select", lesson.get("SK"), "SK", notes)
+    select_with_fallback(page, "SP-list-select", lesson.get("SP"), "SP", notes)
+    select_with_fallback(page, "SK2-list-select", lesson.get("SK2"), "SK2", notes, optional=True)
+    select_with_fallback(page, "SP2-list-select", lesson.get("SP2"), "SP2", notes, optional=True)
 
     fill_textbox(page, "Objektif", lesson.get("Objective"))
     fill_textbox(page, "Kriteria Kejayaan", lesson.get("SuccessCriteria"))
@@ -871,6 +925,7 @@ def fill_erph_form(page, timetable, lesson):
     if language:
         select_list_option(page, "Pilih Bahasa-list-select", language)
     log("Form filled successfully")
+    return notes
 
 
 def main():
@@ -920,11 +975,14 @@ def main():
                     else:
                         start_next_rph(page)
 
-                    fill_erph_form(page, timetable, lesson)
+                    notes = fill_erph_form(page, timetable, lesson)
                     if DEBUG_MODE:
                         input("Review the completed form, then press ENTER to save...")
                     click_save(page)
-                    update_timetable_status(slot_id, STATUS_DONE, "Submitted successfully")
+                    done_message = "Submitted successfully"
+                    if notes:
+                        done_message += " | AUTO-PICKED: " + " ; ".join(notes)
+                    update_timetable_status(slot_id, STATUS_DONE, done_message)
                     pause(page, 800)
                 except Exception as error:
                     message = clean(str(error))
