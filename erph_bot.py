@@ -956,10 +956,12 @@ def pick_any_option(page, testid, wanted, field_name, notes, context=""):
     placeholders = [item for item in options if PLACEHOLDER_RE.search(item["raw"])]
     real = [item for item in options if not PLACEHOLDER_RE.search(item["raw"])]
 
+    # "Fact or Fiction (Part 2/3)" should match "Fact or Fiction": ignore the "(Part n/m)" label when scoring.
+    wanted_scored = re.sub(r"\(\s*part\s*\d+\s*(?:/|of)\s*\d+\s*\)", "", wanted, flags=re.I).strip() or wanted
     best, best_score = None, 0.0
     if wanted:
         for item in real:
-            score = token_score(wanted, item["desc"] or item["norm"])
+            score = token_score(wanted_scored, item["desc"] or item["norm"])
             if score > best_score:
                 best, best_score = item, score
 
@@ -1061,7 +1063,8 @@ def main():
         return
     failed = 0
     _key, _model, _url = ai_settings()
-    log(f"AI matching: ON (model {_model})" if (_key and _model and _url) else "AI matching: OFF")
+    _missing = [name for name, value in (("AI_API_KEY", _key), ("AI_MODEL", _model), ("AI_BASE_URL", _url)) if not value]
+    log(f"AI matching: ON (model {_model})" if not _missing else f"AI matching: OFF (not set: {', '.join(_missing)})")
     with sync_playwright() as playwright:
         context = None
         try:
