@@ -38,6 +38,9 @@ def pull(excel_path, lesson_tab, timetable_tab, status_columns):
             missing = [c for c in status_columns if c not in header]
             if missing:
                 start = len(header) + 1
+                needed = start + len(missing) - 1
+                if needed > ws.col_count:  # grid too narrow: add the columns first
+                    ws.add_cols(needed - ws.col_count)
                 ws.update(
                     range_name=gspread.utils.rowcol_to_a1(1, start),
                     values=[missing],
