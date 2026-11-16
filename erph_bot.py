@@ -1,0 +1,952 @@
+import os
+import re
+import sys
+import time
+import unicodedata
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pandas as pd  # type: ignore[reportMissingModuleSource]
+from openpyxl import load_workbook  # type: ignore[reportMissingModuleSource]
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError  # type: ignore[reportMissingImports]
+
+import gsheet_sync
+
+APP_URL = "https://www.appsheet.com/start/4b240be1-4ccd-4180-bc86-cdb4d57d6871"
+EXCEL_FILE = "erph_data.xlsx"
+LESSON_SHEET = "Lessons"
+TIMETABLE_SHEET = "Timetable"
+PROFILE_DIR = Path("profiles/erph_session").resolve()
+
+# --- GitHub Actions / cloud settings ---------------------------------------
+IS_CI = os.getenv("CI", "").lower() == "true"
+AUTH_STATE = Path("auth.json")          # saved Google login (made by save_login.py)
+ARTIFACT_DIR = Path("artifacts")        # failure screenshots, uploaded by the workflow
+MY_TZ = ZoneInfo("Asia/Kuala_Lumpur")
+
+FIRST_RUN_LOGIN = False
+DEBUG_MODE = False
+HEADLESS = False
+
+DEFAULT_TIMEOUT = 20000
+NAV_TIMEOUT = 45000
+
+STATUS_DONE = "DONE"
+STATUS_FAILED = "FAILED"
+
+TIMETABLE_REQUIRED_COLUMNS = [
+    "SlotID",
+    "Date",
+    "Day",
+    "StartTime",
+    "EndTime",
+    "Form",
+    "ClassName",
+    "SelectedLessonID",
+]
+TIMETABLE_STATUS_COLUMNS = ["Status", "ProcessedAt", "Message"]
+
+
+def clean(value):
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except Exception:
+        pass
+    text = unicodedata.normalize("NFKC", str(value))
+    text = text.replace("_x000D_", "\n")
+    text = text.replace("\u00A0", " ")
+    text = text.replace("\u200B", "")
+    text = text.replace("\u200C", "")
+    text = text.replace("\u200D", "")
+    text = text.replace("\ufeff", "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def normalize_for_match(value):
+    text = clean(value).casefold()
+    replacements = {
+        "&": " and ",
+        "–": "-",
+        "—": "-",
+        "’": "'",
+        "‘": "'",
+        "“": '"',
+        "”": '"',
+    }
+    for old, new in replacements.items():
+        text = text.replace(old, new)
+    text = re.sub(r"[^\w\s.]", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def normalize_description_without_code(value):
+    text = normalize_for_match(value)
+    return re.sub(r"^\d+(?:\.\d+)+\s*", "", text).strip()
+
+
+def extract_standard_code(value):
+    match = re.search(r"\d+(?:\.\d+)+", clean(value))
+    return match.group(0) if match else ""
+
+
+def is_helper_option_text(value):
+    text = normalize_for_match(value)
+    if not text:
+        return True
+    return any(text.startswith(prefix) for prefix in (
+        "use ", "add ", "create ", "search for ", "no match", "no matches"
+    ))
+
+
+def normalize_excel_date(value):
+    if not clean(value):
+        return ""
+    for kwargs in ({"format": "mixed", "dayfirst": True}, {"dayfirst": True}):
+        try:
+            date_value = pd.to_datetime(value, errors="coerce", **kwargs)
+            if pd.notna(date_value):
+                return date_value.strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    return clean(value)
+
+
+def save_screenshot(page, name):
+    try:
+        ARTIFACT_DIR.mkdir(exist_ok=True)
+        safe = re.sub(r"[^\w.-]", "_", name)
+        page.screenshot(path=str(ARTIFACT_DIR / f"{safe}.png"), full_page=True)
+    except Exception:
+        pass
+
+
+def now_seconds():
+    return time.monotonic()
+
+
+def pause(page, milliseconds):
+    page.wait_for_timeout(milliseconds)
+
+
+def ensure_timetable_status_columns():
+    workbook = load_workbook(EXCEL_FILE)
+    if TIMETABLE_SHEET not in workbook.sheetnames:
+        raise RuntimeError(f"Sheet {TIMETABLE_SHEET!r} was not found in {EXCEL_FILE}.")
+    worksheet = workbook[TIMETABLE_SHEET]
+    headers = [clean(cell.value) for cell in worksheet[1]]
+    existing = set(headers)
+    changed = False
+    for column in TIMETABLE_STATUS_COLUMNS:
+        if column not in existing:
+            worksheet.cell(row=1, column=worksheet.max_column + 1, value=column)
+            changed = True
+    if changed:
+        workbook.save(EXCEL_FILE)
+        log("Added Status, ProcessedAt, and/or Message columns to Timetable.")
+
+
+def get_timetable_header_map(workbook):
+    worksheet = workbook[TIMETABLE_SHEET]
+    return {
+        clean(cell.value): index + 1
+        for index, cell in enumerate(worksheet[1])
+        if clean(cell.value)
+    }
+
+
+def update_timetable_status(slot_id, status, message=""):
+    slot_id = clean(slot_id)
+    if not slot_id:
+        return
+    workbook = load_workbook(EXCEL_FILE)
+    if TIMETABLE_SHEET not in workbook.sheetnames:
+        raise RuntimeError(f"Sheet {TIMETABLE_SHEET!r} was not found in {EXCEL_FILE}.")
+    worksheet = workbook[TIMETABLE_SHEET]
+    header_map = get_timetable_header_map(workbook)
+    missing = [column for column in ["SlotID", *TIMETABLE_STATUS_COLUMNS] if column not in header_map]
+    if missing:
+        raise RuntimeError(f"Missing Timetable columns: {', '.join(missing)}")
+    row_number = None
+    for row in range(2, worksheet.max_row + 1):
+        if clean(worksheet.cell(row=row, column=header_map["SlotID"]).value) == slot_id:
+            row_number = row
+            break
+    if row_number is None:
+        raise RuntimeError(f"SlotID {slot_id!r} was not found in Timetable.")
+    worksheet.cell(row=row_number, column=header_map["Status"], value=status)
+    processed_at = datetime.now(MY_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    worksheet.cell(row=row_number, column=header_map["ProcessedAt"], value=processed_at)
+    worksheet.cell(row=row_number, column=header_map["Message"], value=clean(message)[:500])
+    workbook.save(EXCEL_FILE)
+    if gsheet_sync.enabled():
+        try:
+            gsheet_sync.push_status(slot_id, status, processed_at, clean(message)[:500])
+        except Exception as error:
+            log(f"WARNING: could not write status to Google Sheet: {error}")
+    log(f"Timetable updated: SlotID={slot_id}, Status={status}")
+
+
+def load_jobs():
+    if gsheet_sync.enabled():
+        gsheet_sync.pull(EXCEL_FILE, LESSON_SHEET, TIMETABLE_SHEET, TIMETABLE_STATUS_COLUMNS)
+    ensure_timetable_status_columns()
+    lessons = pd.read_excel(EXCEL_FILE, sheet_name=LESSON_SHEET)
+    timetable = pd.read_excel(EXCEL_FILE, sheet_name=TIMETABLE_SHEET)
+    lessons.columns = [clean(column) for column in lessons.columns]
+    timetable.columns = [clean(column) for column in timetable.columns]
+
+    if lessons.empty:
+        raise RuntimeError("The Lessons sheet is empty.")
+    if timetable.empty:
+        raise RuntimeError("The Timetable sheet is empty.")
+    if "LessonID" not in lessons.columns:
+        raise RuntimeError("The Lessons sheet must contain a LessonID column.")
+
+    missing_columns = [column for column in TIMETABLE_REQUIRED_COLUMNS if column not in timetable.columns]
+    if missing_columns:
+        raise RuntimeError(f"The Timetable sheet is missing: {', '.join(missing_columns)}")
+
+    for column in TIMETABLE_STATUS_COLUMNS:
+        if column not in timetable.columns:
+            timetable[column] = ""
+    timetable = timetable.copy()
+    timetable["Date"] = timetable["Date"].apply(normalize_excel_date)
+
+    lesson_map = {
+        clean(row.get("LessonID")): row.copy()
+        for _, row in lessons.iterrows()
+        if clean(row.get("LessonID"))
+    }
+
+    jobs = []
+    for _, row in timetable.iterrows():
+        slot = row.copy()
+        slot_id = clean(slot.get("SlotID"))
+        lesson_id = clean(slot.get("SelectedLessonID"))
+        status = clean(slot.get("Status")).upper()
+        if status == STATUS_DONE:
+            log(f"Skipping DONE SlotID={slot_id}")
+            continue
+        if not lesson_id:
+            log(f"Skipping SlotID={slot_id}: SelectedLessonID is blank")
+            continue
+        lesson = lesson_map.get(lesson_id)
+        if lesson is None:
+            message = f"LessonID {lesson_id!r} was not found in Lessons."
+            log(f"Skipping SlotID={slot_id}: {message}")
+            update_timetable_status(slot_id, STATUS_FAILED, message)
+            continue
+        jobs.append((slot.copy(), lesson.copy()))
+
+    if not jobs:
+        log("No pending timetable rows were found. Nothing to do.")
+    return jobs
+
+
+def set_timeouts(page):
+    page.set_default_timeout(DEFAULT_TIMEOUT)
+    page.set_default_navigation_timeout(NAV_TIMEOUT)
+
+
+def launch_context(playwright):
+    if IS_CI:
+        if not AUTH_STATE.exists():
+            raise RuntimeError("auth.json is missing. Add the AUTH_STATE_B64 secret (see README).")
+        browser = playwright.chromium.launch(
+            channel="chrome",
+            headless=HEADLESS,  # runs headed inside xvfb in the workflow
+            args=["--no-first-run", "--disable-blink-features=AutomationControlled"],
+        )
+        return browser.new_context(
+            storage_state=str(AUTH_STATE),
+            viewport={"width": 1440, "height": 900},
+            locale="en-MY",
+            timezone_id="Asia/Kuala_Lumpur",
+        )
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    return playwright.chromium.launch_persistent_context(
+        user_data_dir=str(PROFILE_DIR),
+        channel="chrome",
+        headless=HEADLESS,
+        viewport={"width": 1440, "height": 900},
+        args=[
+            "--start-maximized",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-blink-features=AutomationControlled",
+        ],
+    )
+
+
+def get_working_page(context):
+    if context.pages:
+        page = context.pages[0]
+        page.bring_to_front()
+        return page
+    page = context.new_page()
+    page.bring_to_front()
+    return page
+
+
+def get_popup(page):
+    candidates = [
+        page.locator("[role='dialog']:visible").last,
+        page.locator("[data-testid='list-select-popup']:visible").last,
+    ]
+    for candidate in candidates:
+        try:
+            if candidate.count() and candidate.is_visible():
+                return candidate
+        except Exception:
+            pass
+    return None
+
+
+def close_popup(page):
+    try:
+        page.keyboard.press("Escape")
+        pause(page, 150)
+    except Exception:
+        pass
+
+
+def wait_for_any_loading_to_finish(page, timeout=8000):
+    selectors = [
+        ".loading:visible",
+        ".loader:visible",
+        ".spinner:visible",
+        "[role='progressbar']:visible",
+        "[data-testid*='loading']:visible",
+        "[data-testid*='spinner']:visible",
+        ".appsheet-loading:visible",
+        ".appsheet-spinner:visible",
+    ]
+    deadline = now_seconds() + timeout / 1000
+    while now_seconds() < deadline:
+        if not any(page.locator(selector).count() for selector in selectors):
+            return
+        pause(page, 200)
+
+
+def wait_for_create_rph_form(page, timeout=15000):
+    deadline = now_seconds() + timeout / 1000
+    selectors = [
+        "MINGGU-list-select",
+        "ID MINGGU-list-select",
+    ]
+    while now_seconds() < deadline:
+        for testid in selectors:
+            field = page.get_by_test_id(testid).first
+            try:
+                if field.count() and field.is_visible():
+                    return True
+            except Exception:
+                pass
+        pause(page, 250)
+    return False
+
+
+def wait_after_save(page):
+    try:
+        page.wait_for_load_state("networkidle", timeout=10000)
+    except Exception:
+        pass
+    wait_for_any_loading_to_finish(page, timeout=8000)
+    pause(page, 800)
+
+
+def scroll_to(locator):
+    locator.scroll_into_view_if_needed(timeout=4000)
+
+
+def click_fast(locator, timeout=5000):
+    scroll_to(locator)
+    try:
+        locator.click(timeout=timeout)
+    except Exception:
+        locator.click(timeout=timeout, force=True)
+
+
+def click_my_erph(page):
+    card = page.get_by_test_id("div-with-input-handling").filter(
+        has=page.get_by_text("MY eRPH", exact=True), visible=True
+    ).first
+    card.wait_for(state="visible", timeout=15000)
+    click_fast(card)
+    pause(page, 1200)
+    log("Opened MY eRPH")
+
+
+def click_teacher(page):
+    teacher_name = "SIVARAMAN A/L P RAJAMANICKAM"
+    card = page.get_by_test_id("div-with-input-handling").filter(
+        has=page.get_by_text(teacher_name, exact=True), visible=True
+    ).first
+    card.wait_for(state="visible", timeout=15000)
+    click_fast(card)
+    pause(page, 1500)
+    log("Opened teacher profile")
+
+
+def click_add(page):
+    button = page.get_by_role("button", name="Add", exact=True).first
+    button.wait_for(state="visible", timeout=15000)
+    click_fast(button)
+    if not wait_for_create_rph_form(page, timeout=15000):
+        raise RuntimeError("Create RPH form did not appear after clicking Add.")
+    log("Opened Create RPH form")
+
+
+def fill_textbox(page, label, value):
+    value = clean(value)
+    if not value:
+        return
+    box = page.get_by_role("textbox", name=label).first
+    box.wait_for(state="visible", timeout=10000)
+    scroll_to(box)
+    box.fill(value, timeout=6000)
+    log(f"Filled {label}")
+
+
+def collect_visible_option_buttons(root):
+    items = []
+    buttons = root.locator("button:visible, [role='button']:visible")
+    for index in range(buttons.count()):
+        try:
+            button = buttons.nth(index)
+            raw = clean(button.inner_text())
+            if not raw or is_helper_option_text(raw):
+                continue
+            items.append({
+                "button": button,
+                "raw": raw,
+                "norm": normalize_for_match(raw),
+                "code": extract_standard_code(raw),
+                "desc": normalize_description_without_code(raw),
+            })
+        except Exception:
+            pass
+    return items
+
+
+def get_popup_search(root):
+    candidates = [
+        root.locator("input:visible").first,
+        root.get_by_role("textbox").first,
+    ]
+    for search in candidates:
+        try:
+            if search.count() and search.is_visible():
+                return search
+        except Exception:
+            pass
+    return None
+
+
+def search_popup(page, root, search_term, settle_ms=600):
+    search = get_popup_search(root)
+    if search is None:
+        return False
+    search.click(timeout=2500)
+    search.fill(search_term, timeout=2500)
+    pause(page, settle_ms)
+    return True
+
+
+def token_score(expected, actual):
+    expected_tokens = set(normalize_for_match(expected).split())
+    actual_tokens = set(normalize_for_match(actual).split())
+    if not expected_tokens:
+        return 0.0
+    return len(expected_tokens & actual_tokens) / len(expected_tokens)
+
+
+def choose_matching_option(root, expected_value, field_name, min_fuzzy=0.70):
+    expected_raw = clean(expected_value)
+    expected_norm = normalize_for_match(expected_raw)
+    expected_code = extract_standard_code(expected_raw)
+    options = collect_visible_option_buttons(root)
+
+    if expected_code:
+        for item in options:
+            if item["code"] == expected_code or item["raw"] == expected_code:
+                click_fast(item["button"], timeout=4000)
+                log(f"{field_name}: selected code {item['raw']!r}")
+                return True
+
+    for item in options:
+        if item["norm"] == expected_norm:
+            click_fast(item["button"], timeout=4000)
+            log(f"{field_name}: selected exact {item['raw']!r}")
+            return True
+
+    for item in options:
+        if expected_norm and (expected_norm in item["norm"] or item["norm"] in expected_norm):
+            click_fast(item["button"], timeout=4000)
+            log(f"{field_name}: selected contains match {item['raw']!r}")
+            return True
+
+    best = None
+    best_score = 0.0
+    for item in options:
+        score = token_score(expected_raw, item["desc"] or item["norm"])
+        if score > best_score:
+            best, best_score = item, score
+    if best and best_score >= min_fuzzy:
+        click_fast(best["button"], timeout=4000)
+        log(f"{field_name}: selected fuzzy match {best['raw']!r} ({best_score:.2f})")
+        return True
+    return False
+
+
+def select_list_option(page, testid, value, must_confirm=False, allow_search=True):
+    value = clean(value)
+    if not value:
+        return True
+
+    close_popup(page)
+    opener = page.get_by_test_id(testid).first
+    opener.wait_for(state="visible", timeout=10000)
+    click_fast(opener)
+    pause(page, 400)
+    popup = get_popup(page)
+    root = popup if popup else page
+
+    if choose_matching_option(root, value, testid):
+        pause(page, 350)
+        close_popup(page)
+        return True
+
+    if allow_search and search_popup(page, root, extract_standard_code(value) or value):
+        popup = get_popup(page)
+        root = popup if popup else page
+        if choose_matching_option(root, value, testid):
+            pause(page, 350)
+            close_popup(page)
+            return True
+
+    visible_options = [item["raw"] for item in collect_visible_option_buttons(root)]
+    close_popup(page)
+    raise RuntimeError(
+        f"Could not select {value!r} for {testid}. Visible options: {visible_options!r}"
+    )
+
+
+def is_english_subject(value):
+    return "english" in normalize_for_match(value)
+
+
+def is_ppki_english_option(value):
+    normalized = normalize_for_match(value)
+    return "english" in normalized and "ppki" in normalized
+
+
+def select_english_subject(page):
+    """Fast, safe subject selection: search ENG and never choose English PPKI."""
+    testid = "Subjek-list-select"
+    close_popup(page)
+    opener = page.get_by_test_id(testid).first
+    opener.wait_for(state="visible", timeout=10000)
+    click_fast(opener)
+    pause(page, 350)
+
+    popup = get_popup(page)
+    root = popup if popup else page
+    if not search_popup(page, root, "ENG", settle_ms=700):
+        close_popup(page)
+        raise RuntimeError("The Subjek popup search box was not found.")
+
+    popup = get_popup(page)
+    root = popup if popup else page
+    options = collect_visible_option_buttons(root)
+
+    # Only select a general English option. English PPKI is permanently excluded.
+    exact = [item for item in options if item["norm"] == "english"]
+    starts_with = [
+        item for item in options
+        if item["norm"].startswith("english") and not is_ppki_english_option(item["raw"])
+    ]
+    contains = [
+        item for item in options
+        if "english" in item["norm"] and not is_ppki_english_option(item["raw"])
+    ]
+
+    for choices, rule in ((exact, "exact English"), (starts_with, "English non-PPKI"), (contains, "first English non-PPKI")):
+        if choices:
+            chosen = choices[0]
+            click_fast(chosen["button"], timeout=4000)
+            pause(page, 500)
+            close_popup(page)
+            log(f"Subject selected ({rule}): {chosen['raw']!r}")
+            return True
+
+    visible_options = [item["raw"] for item in options]
+    close_popup(page)
+    raise RuntimeError(
+        "No safe English subject was found after searching 'ENG'. "
+        f"Visible filtered results: {visible_options!r}"
+    )
+
+
+def select_subject(page, subject_value):
+    subject_value = clean(subject_value)
+    if is_english_subject(subject_value):
+        return select_english_subject(page)
+    return select_list_option(page, "Subjek-list-select", subject_value, allow_search=True)
+
+
+def skill_group_from_sk(value):
+    raw = clean(value)
+    lead = re.match(r"\s*(\d+)", raw)
+    if lead:
+        return {
+            "1": "listening",
+            "2": "speaking",
+            "3": "reading",
+            "4": "writing",
+            "5": "literature",
+        }.get(lead.group(1))
+    text = normalize_for_match(raw)
+    if "listening" in text:
+        return "listening"
+    if "speaking" in text or "communicate" in text:
+        return "speaking"
+    if "reading" in text:
+        return "reading"
+    if "writing" in text or "print and digital media" in text:
+        return "writing"
+    if "literature" in text:
+        return "literature"
+    return None
+
+
+def choose_topic_based_on_sk(root, sk_value):
+    group = skill_group_from_sk(sk_value)
+    priorities = {
+        "listening": ["listening skills", "1 0", "1 1", "1 2", "1 3"],
+        "speaking": ["speaking skills", "2 0", "2 1", "2 2", "2 3", "2 4"],
+        "reading": ["reading skills", "3 0", "3 1", "3 2"],
+        "writing": ["writing skills", "4 0", "4 1", "4 2"],
+        "literature": ["literature in action", "5 0", "5 1", "5 2", "5 3"],
+    }
+    for needle in priorities.get(group, []):
+        for item in collect_visible_option_buttons(root):
+            if needle in item["norm"]:
+                click_fast(item["button"], timeout=4000)
+                log(f"Topic selected by SK fallback: {item['raw']!r}")
+                return True
+    return False
+
+
+def select_topic_with_sk_fallback(page, topic_value, sk_value):
+    topic_value = clean(topic_value)
+    testid = "Tema/Bidang/Tajuk-list-select"
+    close_popup(page)
+    opener = page.get_by_test_id(testid).first
+    opener.wait_for(state="visible", timeout=10000)
+    click_fast(opener)
+    pause(page, 400)
+    popup = get_popup(page)
+    root = popup if popup else page
+
+    if topic_value and choose_matching_option(root, topic_value, testid, min_fuzzy=0.60):
+        close_popup(page)
+        return True
+    if topic_value and search_popup(page, root, extract_standard_code(topic_value) or topic_value):
+        popup = get_popup(page)
+        root = popup if popup else page
+        if choose_matching_option(root, topic_value, testid, min_fuzzy=0.60):
+            close_popup(page)
+            return True
+    if choose_topic_based_on_sk(root, sk_value):
+        close_popup(page)
+        return True
+    close_popup(page)
+    raise RuntimeError(f"Could not select topic {topic_value!r}.")
+
+
+def select_sp(page, value, testid, field_name):
+    value = clean(value)
+    if not value:
+        return True
+    return select_list_option(page, testid, value, must_confirm=False, allow_search=True)
+
+
+def parse_time(value):
+    text = clean(value).lower()
+    match = re.search(r"(\d{1,2})[:.](\d{2})\s*(am|pm)?", text)
+    if not match:
+        return None
+    hour = int(match.group(1))
+    minute = int(match.group(2))
+    suffix = match.group(3)
+    if suffix == "pm" and hour != 12:
+        hour += 12
+    elif suffix == "am" and hour == 12:
+        hour = 0
+    elif suffix is None and 1 <= hour <= 6:
+        hour += 12
+    return hour, minute
+
+
+def select_time_option(page, testid, time_value, start_time_value=None):
+    requested = parse_time(time_value)
+    if requested is None:
+        return select_list_option(page, testid, time_value, allow_search=True)
+    requested_minutes = requested[0] * 60 + requested[1]
+    start = parse_time(start_time_value) if start_time_value else None
+    start_minutes = start[0] * 60 + start[1] if start else None
+
+    close_popup(page)
+    opener = page.get_by_test_id(testid).first
+    opener.wait_for(state="visible", timeout=10000)
+    click_fast(opener)
+    pause(page, 400)
+    popup = get_popup(page)
+    root = popup if popup else page
+
+    candidates = []
+    for item in collect_visible_option_buttons(root):
+        parsed = parse_time(item["raw"])
+        if parsed is None:
+            continue
+        minutes = parsed[0] * 60 + parsed[1]
+        if minutes == requested_minutes and (start_minutes is None or minutes > start_minutes):
+            candidates.append(item)
+    if candidates:
+        click_fast(candidates[0]["button"], timeout=4000)
+        pause(page, 300)
+        close_popup(page)
+        log(f"{testid}: selected {candidates[0]['raw']!r}")
+        return True
+
+    close_popup(page)
+    return select_list_option(page, testid, time_value, allow_search=True)
+
+
+def select_week_and_open_final_form(page, week_value):
+    week_value = clean(week_value)
+    if not week_value:
+        raise RuntimeError("Week is blank in the Lessons sheet.")
+
+    week_selector = None
+    for testid in ("MINGGU-list-select", "ID MINGGU-list-select"):
+        candidate = page.get_by_test_id(testid).first
+        try:
+            if candidate.count() and candidate.is_visible():
+                week_selector = candidate
+                break
+        except Exception:
+            pass
+    if week_selector is None:
+        raise RuntimeError("MINGGU selector was not found.")
+
+    click_fast(week_selector)
+    pause(page, 350)
+    popup = get_popup(page)
+    if popup is None:
+        raise RuntimeError("MINGGU popup was not found.")
+    if not search_popup(page, popup, week_value, settle_ms=600):
+        raise RuntimeError("MINGGU search box was not found.")
+
+    popup = get_popup(page)
+    root = popup if popup else page
+    if not choose_matching_option(root, week_value, "MINGGU-list-select", min_fuzzy=1.0):
+        close_popup(page)
+        raise RuntimeError(f"Could not select week {week_value!r}.")
+    pause(page, 500)
+
+    save_btn = page.get_by_test_id("footer-button-save").first
+    save_btn.wait_for(state="visible", timeout=10000)
+    click_fast(save_btn)
+    wait_after_save(page)
+
+    # The app's confirmation/detail route requires the forward action and then
+    # the selected week before it exposes the full RPH editor.
+    arrow = page.get_by_role("button", name=re.compile(r"arrow|next|continue|open", re.I)).first
+    try:
+        arrow.wait_for(state="visible", timeout=5000)
+        click_fast(arrow)
+    except Exception:
+        buttons = page.locator("button:visible, [role='button']:visible")
+        if buttons.count() == 0:
+            raise RuntimeError("Could not find the post-save forward button.")
+        click_fast(buttons.last)
+    pause(page, 900)
+
+    week_button = page.get_by_role("button", name=re.compile(re.escape(week_value), re.I)).first
+    week_button.wait_for(state="visible", timeout=10000)
+    click_fast(week_button)
+    pause(page, 900)
+
+    create_button = page.get_by_role("button", name=re.compile(r"Catat eRPH Anda|Create RPH", re.I)).first
+    create_button.wait_for(state="visible", timeout=10000)
+    click_fast(create_button)
+    if not wait_for_create_rph_form(page, timeout=15000):
+        raise RuntimeError("Final Create RPH form did not appear.")
+
+
+def click_save(page):
+    button = page.get_by_test_id("footer-button-save").first
+    button.wait_for(state="visible", timeout=10000)
+    click_fast(button)
+    wait_after_save(page)
+    log("RPH saved")
+
+
+def start_next_rph(page):
+    wait_after_save(page)
+    candidates = [
+        page.get_by_role("button", name=re.compile(r"Catat eRPH Anda", re.I)).first,
+        page.get_by_role("button", name=re.compile(r"Create RPH", re.I)).first,
+        page.get_by_role("button", name=re.compile(r"Tambah.*RPH|New.*RPH", re.I)).first,
+        page.get_by_role("button", name="Add", exact=True).first,
+    ]
+    last_error = None
+    for candidate in candidates:
+        try:
+            if candidate.count() == 0 or not candidate.is_visible():
+                continue
+            click_fast(candidate)
+            if wait_for_create_rph_form(page, timeout=12000):
+                log("Opened next Create RPH form")
+                return
+        except Exception as error:
+            last_error = error
+    raise RuntimeError(f"Could not start the next RPH. Last error: {last_error}")
+
+
+def fill_erph_form(page, timetable, lesson):
+    close_popup(page)
+    log(f"Filling SlotID={clean(timetable.get('SlotID'))}")
+
+    fill_textbox(page, "Tarikh", timetable.get("Date"))
+    select_time_option(page, "Masa Mula-list-select", timetable.get("StartTime"))
+    select_time_option(
+        page,
+        "Masa Tamat-list-select",
+        timetable.get("EndTime"),
+        start_time_value=timetable.get("StartTime"),
+    )
+    select_list_option(page, "Tingkatan-list-select", timetable.get("Form"))
+    select_list_option(page, "Nama Kelas-list-select", timetable.get("ClassName"))
+
+    # English uses the special fast and PPKI-safe selector.
+    select_subject(page, lesson.get("Subject", "English"))
+
+    select_topic_with_sk_fallback(page, lesson.get("Topic"), lesson.get("SK"))
+
+    sk1 = clean(lesson.get("SK"))
+    sp1 = clean(lesson.get("SP"))
+    sk2 = clean(lesson.get("SK2"))
+    sp2 = clean(lesson.get("SP2"))
+    if sk1:
+        select_list_option(page, "SK-list-select", sk1, allow_search=True)
+    if sp1:
+        select_sp(page, sp1, "SP-list-select", "SP")
+    if sk2:
+        select_list_option(page, "SK2-list-select", sk2, allow_search=True)
+    if sp2:
+        select_sp(page, sp2, "SP2-list-select", "SP2")
+
+    fill_textbox(page, "Objektif", lesson.get("Objective"))
+    fill_textbox(page, "Kriteria Kejayaan", lesson.get("SuccessCriteria"))
+    fill_textbox(page, "Aktiviti PdPC", lesson.get("Activities"))
+    fill_textbox(page, "Refleksi", lesson.get("Reflection"))
+
+    language = clean(lesson.get("Language"))
+    if language:
+        select_list_option(page, "Pilih Bahasa-list-select", language)
+    log("Form filled successfully")
+
+
+def main():
+    jobs = load_jobs()
+    if not jobs:
+        return
+    failed = 0
+    with sync_playwright() as playwright:
+        context = None
+        try:
+            context = launch_context(playwright)
+            page = get_working_page(context)
+            set_timeouts(page)
+
+            if FIRST_RUN_LOGIN:
+                page.goto(APP_URL, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
+                input("Log in manually in Chrome, then press ENTER here to close the test run...")
+                return
+
+            page.goto(APP_URL, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
+            try:
+                page.wait_for_load_state("networkidle", timeout=10000)
+            except Exception:
+                pass
+            if "accounts.google.com" in page.url.lower():
+                save_screenshot(page, "login_required")
+                raise RuntimeError(
+                    "Google login is required. Locally: set FIRST_RUN_LOGIN = True and run once. "
+                    "On GitHub: re-run save_login.py and update the AUTH_STATE_B64 secret."
+                )
+
+            click_my_erph(page)
+            click_teacher(page)
+
+            total = len(jobs)
+            for index, (timetable, lesson) in enumerate(jobs, start=1):
+                slot_id = clean(timetable.get("SlotID"))
+                lesson_id = clean(timetable.get("SelectedLessonID"))
+                log("=" * 72)
+                log(f"PROCESSING {index}/{total}: SlotID={slot_id}, LessonID={lesson_id}")
+                try:
+                    if index == 1:
+                        click_add(page)
+                        select_week_and_open_final_form(page, lesson.get("Week"))
+                    else:
+                        start_next_rph(page)
+
+                    fill_erph_form(page, timetable, lesson)
+                    if DEBUG_MODE:
+                        input("Review the completed form, then press ENTER to save...")
+                    click_save(page)
+                    update_timetable_status(slot_id, STATUS_DONE, "Submitted successfully")
+                    pause(page, 800)
+                except Exception as error:
+                    message = clean(str(error))
+                    log(f"FAILED SlotID={slot_id}: {message}")
+                    failed += 1
+                    save_screenshot(page, f"failed_{slot_id}")
+                    update_timetable_status(slot_id, STATUS_FAILED, message)
+                    close_popup(page)
+                    continue
+
+            # Placed outside the 'for' loop: runs once all rows are processed
+            log("=" * 72)
+            log("All entries filled! Allowing 5s initial buffer for AppSheet sync...")
+            pause(page, 5000)
+            if IS_CI:
+                pause(page, 10000)  # extra time for AppSheet to sync before the browser closes
+            else:
+                input("Browser is kept open for syncing. Verify data, then press ENTER to close Chrome...")
+            if failed:
+                log(f"{failed} row(s) FAILED. See the Message column in Timetable.")
+                sys.exit(1)
+
+        except PlaywrightTimeoutError as error:
+            log(f"PLAYWRIGHT TIMEOUT: {error}")
+            raise
+        finally:
+            if context:
+                context.close()
+
+
+if __name__ == "__main__":
+    main()
