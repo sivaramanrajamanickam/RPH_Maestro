@@ -894,11 +894,13 @@ def ai_settings():
 
 
 def ai_choose_option(field_name, wanted, context, option_texts):
-    """Optional: ask a language model which dropdown option fits best. Returns an index, or None.
-    Works with any OpenAI-compatible provider. Any problem just means 'no AI answer'."""
+    """Optional: ask a language model which dropdown option fits best.
+    Returns (index or None, short status text) so the log and the Message column show what happened."""
     api_key, model, base_url = ai_settings()
-    if not (api_key and model and base_url and option_texts):
-        return None
+    if not (api_key and model and base_url):
+        return None, ""  # AI is off; nothing to report
+    if not option_texts:
+        return None, "AI not asked: no options"
     shown = [clean(text)[:200] for text in option_texts[:60]]
     numbered = "\n".join(f"{i}. {text}" for i, text in enumerate(shown, start=1))
     prompt = (
@@ -911,6 +913,7 @@ def ai_choose_option(field_name, wanted, context, option_texts):
         "(or, if the text is blank, the best fit for the lesson context). "
         "Reply NONE if no option is a genuinely good fit. Do not guess."
     )
+    log(f"AI asked ({model}): {field_name} {wanted!r} against {len(shown)} options")
     try:
         request = urllib.request.Request(
             f"{base_url}/chat/completions",
@@ -926,14 +929,17 @@ def ai_choose_option(field_name, wanted, context, option_texts):
         answer = str(data["choices"][0]["message"]["content"] or "").strip()
     except Exception as error:
         log(f"AI matching skipped for {field_name}: {error}")
-        return None
+        return None, f"AI error: {str(error)[:60]}"
+    log(f"AI replied for {field_name}: {answer[:60]!r}")
     if "NONE" in answer.upper():
-        return None
+        return None, f"AI checked {len(shown)} options: no good fit"
     match = re.search(r"\d+", answer)
     if not match:
-        return None
+        return None, f"AI reply unclear: {answer[:30]!r}"
     index = int(match.group(0)) - 1
-    return index if 0 <= index < len(shown) else None
+    if 0 <= index < len(shown):
+        return index, ""
+    return None, "AI picked an invalid number"
 
 
 def pick_any_option(page, testid, wanted, field_name, notes, context=""):
@@ -965,21 +971,22 @@ def pick_any_option(page, testid, wanted, field_name, notes, context=""):
             if score > best_score:
                 best, best_score = item, score
 
-    chosen, how = None, ""
+    chosen, how, ai_status = None, "", ""
     if best is not None and best_score >= STRONG_MATCH:
         chosen, how = best, f"close text match {best_score:.0%}"
     if chosen is None and real:
-        index = ai_choose_option(field_name, wanted, context, [item["raw"] for item in real])
+        index, ai_status = ai_choose_option(field_name, wanted, context, [item["raw"] for item in real])
         if index is not None:
             chosen, how = real[index], "AI match"
+    suffix = f"; {ai_status}" if ai_status else ""
     if chosen is None and best is not None and best_score >= OK_MATCH:
-        chosen, how = best, f"text match {best_score:.0%}"
+        chosen, how = best, f"text match {best_score:.0%}{suffix}"
     if chosen is None and placeholders:
-        chosen, how = placeholders[0], "no close match, teacher to select"
+        chosen, how = placeholders[0], f"no close match, teacher to select{suffix}"
     if chosen is None and best is not None:
-        chosen, how = best, f"weak text match {best_score:.0%}"
+        chosen, how = best, f"weak text match {best_score:.0%}{suffix}"
     if chosen is None:
-        chosen, how = random.choice(real or options), "random, nothing similar"
+        chosen, how = random.choice(real or options), f"random, nothing similar{suffix}"
 
     click_fast(chosen["button"], timeout=4000)
     pause(page, 350)
