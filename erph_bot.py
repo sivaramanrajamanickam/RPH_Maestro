@@ -7,9 +7,9 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import pandas as pd  # type: ignore[reportMissingModuleSource]
-from openpyxl import load_workbook  # type: ignore[reportMissingModuleSource]
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError  # type: ignore[reportMissingImports]
+import pandas as pd
+from openpyxl import load_workbook
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
 import gsheet_sync
 
@@ -24,6 +24,7 @@ IS_CI = os.getenv("CI", "").lower() == "true"
 AUTH_STATE = Path("auth.json")          # saved Google login (made by save_login.py)
 ARTIFACT_DIR = Path("artifacts")        # failure screenshots, uploaded by the workflow
 MY_TZ = ZoneInfo("Asia/Kuala_Lumpur")
+CI_EXTRA_SYNC_MS = 10000                # only the final wait before the browser closes on GitHub
 
 FIRST_RUN_LOGIN = False
 DEBUG_MODE = False
@@ -669,8 +670,10 @@ def select_topic_with_sk_fallback(page, topic_value, sk_value):
     if choose_topic_based_on_sk(root, sk_value):
         close_popup(page)
         return True
+    visible = [item["raw"] for item in collect_visible_option_buttons(root)][:40]
+    save_screenshot(page, "topic_failed")
     close_popup(page)
-    raise RuntimeError(f"Could not select topic {topic_value!r}.")
+    raise RuntimeError(f"Could not select topic {topic_value!r}. Visible options: {visible!r}")
 
 
 def select_sp(page, value, testid, field_name):
@@ -760,8 +763,10 @@ def select_week_and_open_final_form(page, week_value):
     popup = get_popup(page)
     root = popup if popup else page
     if not choose_matching_option(root, week_value, "MINGGU-list-select", min_fuzzy=1.0):
+        visible = [item["raw"] for item in collect_visible_option_buttons(root)][:40]
+        save_screenshot(page, f"week_{week_value}")
         close_popup(page)
-        raise RuntimeError(f"Could not select week {week_value!r}.")
+        raise RuntimeError(f"Could not select week {week_value!r}. Visible options: {visible!r}")
     pause(page, 500)
 
     save_btn = page.get_by_test_id("footer-button-save").first
@@ -901,15 +906,17 @@ def main():
             click_teacher(page)
 
             total = len(jobs)
+            needs_full_start = True
             for index, (timetable, lesson) in enumerate(jobs, start=1):
                 slot_id = clean(timetable.get("SlotID"))
                 lesson_id = clean(timetable.get("SelectedLessonID"))
                 log("=" * 72)
                 log(f"PROCESSING {index}/{total}: SlotID={slot_id}, LessonID={lesson_id}")
                 try:
-                    if index == 1:
+                    if needs_full_start:
                         click_add(page)
                         select_week_and_open_final_form(page, lesson.get("Week"))
+                        needs_full_start = False
                     else:
                         start_next_rph(page)
 
@@ -926,6 +933,13 @@ def main():
                     save_screenshot(page, f"failed_{slot_id}")
                     update_timetable_status(slot_id, STATUS_FAILED, message)
                     close_popup(page)
+                    needs_full_start = True
+                    try:  # go back to the teacher screen so the next row starts clean
+                        page.goto(APP_URL, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
+                        click_my_erph(page)
+                        click_teacher(page)
+                    except Exception as recover_error:
+                        log(f"Recovery after failure did not complete: {recover_error}")
                     continue
 
             # Placed outside the 'for' loop: runs once all rows are processed
@@ -933,7 +947,7 @@ def main():
             log("All entries filled! Allowing 5s initial buffer for AppSheet sync...")
             pause(page, 5000)
             if IS_CI:
-                pause(page, 10000)  # extra time for AppSheet to sync before the browser closes
+                pause(page, CI_EXTRA_SYNC_MS)  # nobody presses ENTER on GitHub; set to 0 to disable
             else:
                 input("Browser is kept open for syncing. Verify data, then press ENTER to close Chrome...")
             if failed:
