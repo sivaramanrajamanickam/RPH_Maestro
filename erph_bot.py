@@ -25,6 +25,12 @@ IS_CI = os.getenv("CI", "").lower() == "true"
 AUTH_STATE = Path("auth.json")          # saved Google login (made by save_login.py)
 ARTIFACT_DIR = Path("artifacts")        # failure screenshots, uploaded by the workflow
 MY_TZ = ZoneInfo("Asia/Kuala_Lumpur")
+# Optional AI matching: OFF unless BOTH ANTHROPIC_API_KEY and AI_MODEL are provided from outside the code.
+AI_MODEL = os.getenv("AI_MODEL", "").strip()
+# Text of the dropdown option a teacher picks later, e.g. "[Teacher to select]". Adjust to the exact wording.
+PLACEHOLDER_RE = re.compile(r"teacher.*select|guru.*pilih|pilih.*guru", re.I)
+STRONG_MATCH = 0.75   # word overlap that is trusted without asking AI
+OK_MATCH = 0.50       # word overlap accepted when AI is unavailable
 CI_EXTRA_SYNC_MS = 10000                # only the final wait before the browser closes on GitHub
 
 FIRST_RUN_LOGIN = False
@@ -66,6 +72,26 @@ def clean(value):
     text = text.replace("\u200D", "")
     text = text.replace("\ufeff", "")
     return re.sub(r"\s+", " ", text).strip()
+
+
+def clean_multiline(value):
+    """Like clean(), but keeps line breaks and blank lines (for Objektif, Aktiviti PdPC, etc.)."""
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except Exception:
+        pass
+    text = unicodedata.normalize("NFKC", str(value))
+    text = text.replace("_x000D_\n", "\n").replace("_x000D_", "\n")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    for invisible in ("\u200B", "\u200C", "\u200D", "\ufeff"):
+        text = text.replace(invisible, "")
+    lines = [re.sub(r"[ \t\u00A0]+", " ", line).strip() for line in text.split("\n")]
+    text = "\n".join(lines)
+    text = re.sub(r"\n{3,}", "\n\n", text)  # keep at most one blank line in a row
+    return text.strip()
 
 
 def log(message):
@@ -407,8 +433,8 @@ def click_add(page):
     log("Opened Create RPH form")
 
 
-def fill_textbox(page, label, value):
-    value = clean(value)
+def fill_textbox(page, label, value, multiline=False):
+    value = clean_multiline(value) if multiline else clean(value)
     if not value:
         return
     box = page.get_by_role("textbox", name=label).first
@@ -830,8 +856,47 @@ def start_next_rph(page):
     raise RuntimeError(f"Could not start the next RPH. Last error: {last_error}")
 
 
-def pick_any_option(page, testid, wanted, field_name, notes):
-    """Last resort for a dropdown: choose the closest option, or a random one if nothing is similar."""
+def ai_choose_option(field_name, wanted, context, option_texts):
+    """Optional: ask a language model which dropdown option fits best. Returns an index, or None.
+    Only runs if the ANTHROPIC_API_KEY secret AND the AI_MODEL variable are set; any problem just means 'no AI answer'."""
+    api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+    if not api_key or not AI_MODEL or not option_texts:
+        return None
+    shown = [clean(text)[:200] for text in option_texts[:60]]
+    numbered = "\n".join(f"{i}. {text}" for i, text in enumerate(shown, start=1))
+    prompt = (
+        "You are helping fill a Malaysian secondary-school lesson plan (eRPH, KSSM curriculum).\n"
+        f"Field: {field_name}\n"
+        f"What the teacher wrote: {wanted or '(blank)'}\n"
+        f"Lesson context: {clean(context)[:800] or '(none)'}\n\n"
+        f"Dropdown options:\n{numbered}\n\n"
+        "Reply with ONLY the number of the option that means the same thing as the teacher's text "
+        "(or, if the text is blank, the best fit for the lesson context). "
+        "Reply NONE if no option is a genuinely good fit. Do not guess."
+    )
+    try:
+        import anthropic
+        client = anthropic.Anthropic(api_key=api_key, timeout=30)
+        reply = client.messages.create(
+            model=AI_MODEL, max_tokens=10, messages=[{"role": "user", "content": prompt}]
+        )
+        answer = "".join(getattr(block, "text", "") for block in reply.content).strip()
+    except Exception as error:
+        log(f"AI matching skipped for {field_name}: {error}")
+        return None
+    if "NONE" in answer.upper():
+        return None
+    match = re.search(r"\d+", answer)
+    if not match:
+        return None
+    index = int(match.group(0)) - 1
+    return index if 0 <= index < len(shown) else None
+
+
+def pick_any_option(page, testid, wanted, field_name, notes, context=""):
+    """When the normal match fails or the cell is blank, choose in this order:
+    1) a very close text match, 2) the AI's pick (if enabled), 3) a reasonable text match,
+    4) the 'teacher to select' option, 5) the weak/random last resort."""
     wanted = clean(wanted)
     close_popup(page)
     opener = page.get_by_test_id(testid).first
@@ -845,17 +910,31 @@ def pick_any_option(page, testid, wanted, field_name, notes):
         close_popup(page)
         raise RuntimeError(f"{field_name}: the dropdown has no options to pick from.")
 
-    chosen, best_score = None, 0.0
+    placeholders = [item for item in options if PLACEHOLDER_RE.search(item["raw"])]
+    real = [item for item in options if not PLACEHOLDER_RE.search(item["raw"])]
+
+    best, best_score = None, 0.0
     if wanted:
-        for item in options:
+        for item in real:
             score = token_score(wanted, item["desc"] or item["norm"])
             if score > best_score:
-                chosen, best_score = item, score
-    if chosen is not None:
-        how = f"closest match {best_score:.0%}"
-    else:
-        chosen = random.choice(options)
-        how = "random, nothing similar" if wanted else "random, sheet cell was empty"
+                best, best_score = item, score
+
+    chosen, how = None, ""
+    if best is not None and best_score >= STRONG_MATCH:
+        chosen, how = best, f"close text match {best_score:.0%}"
+    if chosen is None and real:
+        index = ai_choose_option(field_name, wanted, context, [item["raw"] for item in real])
+        if index is not None:
+            chosen, how = real[index], "AI match"
+    if chosen is None and best is not None and best_score >= OK_MATCH:
+        chosen, how = best, f"text match {best_score:.0%}"
+    if chosen is None and placeholders:
+        chosen, how = placeholders[0], "no close match, teacher to select"
+    if chosen is None and best is not None:
+        chosen, how = best, f"weak text match {best_score:.0%}"
+    if chosen is None:
+        chosen, how = random.choice(real or options), "random, nothing similar"
 
     click_fast(chosen["button"], timeout=4000)
     pause(page, 350)
@@ -866,7 +945,7 @@ def pick_any_option(page, testid, wanted, field_name, notes):
     return True
 
 
-def select_with_fallback(page, testid, value, field_name, notes, optional=False):
+def select_with_fallback(page, testid, value, field_name, notes, optional=False, context=""):
     """Normal selection first; if the cell is empty or has no match, auto-pick from the dropdown.
     optional=True leaves an empty cell empty (used for SK2 / SP2)."""
     value = clean(value)
@@ -877,15 +956,15 @@ def select_with_fallback(page, testid, value, field_name, notes, optional=False)
             return select_list_option(page, testid, value, allow_search=True)
         except Exception:
             log(f"{field_name}: no match for {value!r}; picking the closest option instead.")
-    return pick_any_option(page, testid, value, field_name, notes)
+    return pick_any_option(page, testid, value, field_name, notes, context)
 
 
-def select_topic_with_fallback(page, topic_value, sk_value, notes):
+def select_topic_with_fallback(page, topic_value, sk_value, notes, context=""):
     try:
         return select_topic_with_sk_fallback(page, topic_value, sk_value)
     except Exception:
         log(f"Topic: no match for {clean(topic_value)!r}; picking the closest option instead.")
-        return pick_any_option(page, "Tema/Bidang/Tajuk-list-select", topic_value, "Topic", notes)
+        return pick_any_option(page, "Tema/Bidang/Tajuk-list-select", topic_value, "Topic", notes, context)
 
 
 def fill_erph_form(page, timetable, lesson):
@@ -907,19 +986,24 @@ def fill_erph_form(page, timetable, lesson):
     # English uses the special fast and PPKI-safe selector.
     select_subject(page, lesson.get("Subject", "English"))
 
-    select_topic_with_fallback(page, lesson.get("Topic"), lesson.get("SK"), notes)
+    context = (
+        f"Subject: {clean(lesson.get('Subject'))}. Form: {clean(timetable.get('Form'))}. "
+        f"Topic: {clean(lesson.get('Topic'))}. SK: {clean(lesson.get('SK'))}. "
+        f"Objective: {clean(lesson.get('Objective'))}. Activities: {clean(lesson.get('Activities'))[:500]}"
+    )
+    select_topic_with_fallback(page, lesson.get("Topic"), lesson.get("SK"), notes, context)
 
     # Topic, SK and SP are always filled (auto-picked if blank or unmatched).
     # SK2 and SP2 may stay empty; if they have a value that does not match, the closest is used.
-    select_with_fallback(page, "SK-list-select", lesson.get("SK"), "SK", notes)
-    select_with_fallback(page, "SP-list-select", lesson.get("SP"), "SP", notes)
-    select_with_fallback(page, "SK2-list-select", lesson.get("SK2"), "SK2", notes, optional=True)
-    select_with_fallback(page, "SP2-list-select", lesson.get("SP2"), "SP2", notes, optional=True)
+    select_with_fallback(page, "SK-list-select", lesson.get("SK"), "SK", notes, context=context)
+    select_with_fallback(page, "SP-list-select", lesson.get("SP"), "SP", notes, context=context)
+    select_with_fallback(page, "SK2-list-select", lesson.get("SK2"), "SK2", notes, optional=True, context=context)
+    select_with_fallback(page, "SP2-list-select", lesson.get("SP2"), "SP2", notes, optional=True, context=context)
 
-    fill_textbox(page, "Objektif", lesson.get("Objective"))
-    fill_textbox(page, "Kriteria Kejayaan", lesson.get("SuccessCriteria"))
-    fill_textbox(page, "Aktiviti PdPC", lesson.get("Activities"))
-    fill_textbox(page, "Refleksi", lesson.get("Reflection"))
+    fill_textbox(page, "Objektif", lesson.get("Objective"), multiline=True)
+    fill_textbox(page, "Kriteria Kejayaan", lesson.get("SuccessCriteria"), multiline=True)
+    fill_textbox(page, "Aktiviti PdPC", lesson.get("Activities"), multiline=True)
+    fill_textbox(page, "Refleksi", lesson.get("Reflection"), multiline=True)
 
     language = clean(lesson.get("Language"))
     if language:
