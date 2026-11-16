@@ -1,9 +1,11 @@
+import json
 import os
 import random
 import re
 import sys
 import time
 import unicodedata
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -25,8 +27,8 @@ IS_CI = os.getenv("CI", "").lower() == "true"
 AUTH_STATE = Path("auth.json")          # saved Google login (made by save_login.py)
 ARTIFACT_DIR = Path("artifacts")        # failure screenshots, uploaded by the workflow
 MY_TZ = ZoneInfo("Asia/Kuala_Lumpur")
-# Optional AI matching: OFF unless BOTH ANTHROPIC_API_KEY and AI_MODEL are provided from outside the code.
-AI_MODEL = os.getenv("AI_MODEL", "").strip()
+# Optional AI matching (any provider with an OpenAI-compatible API). OFF unless AI_API_KEY, AI_MODEL
+# and AI_BASE_URL are ALL provided from outside the code (GitHub secret/variables or environment).
 # Text of the dropdown option a teacher picks later, e.g. "[Teacher to select]". Adjust to the exact wording.
 PLACEHOLDER_RE = re.compile(r"teacher.*select|guru.*pilih|pilih.*guru", re.I)
 STRONG_MATCH = 0.75   # word overlap that is trusted without asking AI
@@ -856,11 +858,19 @@ def start_next_rph(page):
     raise RuntimeError(f"Could not start the next RPH. Last error: {last_error}")
 
 
+def ai_settings():
+    return (
+        os.getenv("AI_API_KEY", "").strip(),
+        os.getenv("AI_MODEL", "").strip(),
+        os.getenv("AI_BASE_URL", "").strip().rstrip("/"),
+    )
+
+
 def ai_choose_option(field_name, wanted, context, option_texts):
     """Optional: ask a language model which dropdown option fits best. Returns an index, or None.
-    Only runs if the ANTHROPIC_API_KEY secret AND the AI_MODEL variable are set; any problem just means 'no AI answer'."""
-    api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
-    if not api_key or not AI_MODEL or not option_texts:
+    Works with any OpenAI-compatible provider. Any problem just means 'no AI answer'."""
+    api_key, model, base_url = ai_settings()
+    if not (api_key and model and base_url and option_texts):
         return None
     shown = [clean(text)[:200] for text in option_texts[:60]]
     numbered = "\n".join(f"{i}. {text}" for i, text in enumerate(shown, start=1))
@@ -875,12 +885,18 @@ def ai_choose_option(field_name, wanted, context, option_texts):
         "Reply NONE if no option is a genuinely good fit. Do not guess."
     )
     try:
-        import anthropic
-        client = anthropic.Anthropic(api_key=api_key, timeout=30)
-        reply = client.messages.create(
-            model=AI_MODEL, max_tokens=10, messages=[{"role": "user", "content": prompt}]
+        request = urllib.request.Request(
+            f"{base_url}/chat/completions",
+            data=json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}]}).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+                "User-Agent": "erph-bot/1.0",
+            },
         )
-        answer = "".join(getattr(block, "text", "") for block in reply.content).strip()
+        with urllib.request.urlopen(request, timeout=30) as response:
+            data = json.load(response)
+        answer = str(data["choices"][0]["message"]["content"] or "").strip()
     except Exception as error:
         log(f"AI matching skipped for {field_name}: {error}")
         return None
@@ -1017,6 +1033,8 @@ def main():
     if not jobs:
         return
     failed = 0
+    _key, _model, _url = ai_settings()
+    log(f"AI matching: ON (model {_model})" if (_key and _model and _url) else "AI matching: OFF")
     with sync_playwright() as playwright:
         context = None
         try:
