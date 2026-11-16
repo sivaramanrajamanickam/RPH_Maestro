@@ -33,6 +33,7 @@ MY_TZ = ZoneInfo("Asia/Kuala_Lumpur")
 PLACEHOLDER_RE = re.compile(r"teacher.*select|guru.*pilih|pilih.*guru", re.I)
 STRONG_MATCH = 0.75   # word overlap that is trusted without asking AI
 OK_MATCH = 0.50       # word overlap accepted when AI is unavailable
+MAX_FAIL_STREAK = 2   # stop the run after this many failed rows in a row (avoids piling up junk records)
 CI_EXTRA_SYNC_MS = 10000                # only the final wait before the browser closes on GitHub
 
 FIRST_RUN_LOGIN = False
@@ -828,6 +829,32 @@ def select_week_and_open_final_form(page, week_value):
         raise RuntimeError("Final Create RPH form did not appear.")
 
 
+def open_existing_week(page, week_value):
+    """If this week already has an entry (e.g. created by an earlier row/run), open it instead of
+    adding the week again. Returns False, without touching anything, if no such entry is visible."""
+    week_value = clean(week_value)
+    if not week_value:
+        return False
+    button = page.get_by_role("button", name=re.compile(re.escape(week_value), re.I)).first
+    try:
+        if button.count() == 0 or not button.is_visible():
+            return False
+    except Exception:
+        return False
+    click_fast(button)
+    pause(page, 900)
+    create_button = page.get_by_role("button", name=re.compile(r"Catat eRPH Anda|Create RPH", re.I)).first
+    try:
+        create_button.wait_for(state="visible", timeout=10000)
+    except Exception:
+        raise RuntimeError(f"Opened the existing week {week_value!r} but the Create RPH button was not found.")
+    click_fast(create_button)
+    if not wait_for_create_rph_form(page, timeout=15000):
+        raise RuntimeError("Final Create RPH form did not appear (existing week).")
+    log(f"Opened existing week {week_value!r}")
+    return True
+
+
 def click_save(page):
     button = page.get_by_test_id("footer-button-save").first
     button.wait_for(state="visible", timeout=10000)
@@ -1064,6 +1091,7 @@ def main():
 
             total = len(jobs)
             needs_full_start = True
+            fail_streak = 0
             for index, (timetable, lesson) in enumerate(jobs, start=1):
                 slot_id = clean(timetable.get("SlotID"))
                 lesson_id = clean(timetable.get("SelectedLessonID"))
@@ -1071,8 +1099,9 @@ def main():
                 log(f"PROCESSING {index}/{total}: SlotID={slot_id}, LessonID={lesson_id}")
                 try:
                     if needs_full_start:
-                        click_add(page)
-                        select_week_and_open_final_form(page, lesson.get("Week"))
+                        if not open_existing_week(page, lesson.get("Week")):
+                            click_add(page)
+                            select_week_and_open_final_form(page, lesson.get("Week"))
                         needs_full_start = False
                     else:
                         start_next_rph(page)
@@ -1085,11 +1114,13 @@ def main():
                     if notes:
                         done_message += " | AUTO-PICKED: " + " ; ".join(notes)
                     update_timetable_status(slot_id, STATUS_DONE, done_message)
+                    fail_streak = 0
                     pause(page, 800)
                 except Exception as error:
                     message = clean(str(error))
                     log(f"FAILED SlotID={slot_id}: {message}")
                     failed += 1
+                    fail_streak += 1
                     save_screenshot(page, f"failed_{slot_id}")
                     update_timetable_status(slot_id, STATUS_FAILED, message)
                     close_popup(page)
@@ -1100,6 +1131,9 @@ def main():
                         click_teacher(page)
                     except Exception as recover_error:
                         log(f"Recovery after failure did not complete: {recover_error}")
+                    if fail_streak >= MAX_FAIL_STREAK:
+                        log(f"STOPPING: {fail_streak} rows failed in a row. Remaining rows were left untouched.")
+                        break
                     continue
 
             # Placed outside the 'for' loop: runs once all rows are processed
