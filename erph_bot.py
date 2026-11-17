@@ -34,7 +34,7 @@ MY_TZ = ZoneInfo("Asia/Kuala_Lumpur")
 PLACEHOLDER_RE = re.compile(r"teacher.*select|guru.*pilih|pilih.*guru", re.I)
 STRONG_MATCH = 0.75   # word overlap that is trusted without asking AI
 OK_MATCH = 0.50       # word overlap accepted when AI is unavailable
-BOT_VERSION = "2026-11-17c"   # printed at the start of every run so you can tell which file is running
+BOT_VERSION = "2026-11-17d"   # printed at the start of every run so you can tell which file is running
 DEBUG_SCREENSHOTS = os.getenv("DEBUG_SCREENSHOTS", "").strip().lower() in ("1", "true", "yes")
 MAX_FAIL_STREAK = 2   # stop the run after this many failed rows in a row (avoids piling up junk records)
 def _sync_wait_ms():
@@ -173,6 +173,38 @@ def visible_button_names(page, limit=25):
     except Exception:
         pass
     return names[:limit]
+
+
+def read_sync_status(page):
+    """Read AppSheet's own 'Sync status' panel, e.g. {'unsynced': 1, 'last': '9 minutes ago'}. None if not shown."""
+    try:
+        text = page.locator("body").inner_text(timeout=3000)
+    except Exception:
+        return None
+    unsynced = re.search(r"Unsynced changes:\s*(\d+)", text)
+    if not unsynced:
+        return None
+    last = re.search(r"Last sync:\s*([^\n]+)", text)
+    return {"unsynced": int(unsynced.group(1)), "last": last.group(1).strip() if last else "?"}
+
+
+def wait_for_sync(page, max_ms):
+    """Wait until AppSheet reports 0 unsynced changes (or max_ms passes). Replaces a blind final wait."""
+    status = read_sync_status(page)
+    log(f"Sync status: {status}")
+    waited = 0
+    while waited < max_ms:
+        if status is not None and status["unsynced"] == 0:
+            log("All changes are synced.")
+            return True
+        step = min(5000, max_ms - waited)
+        pause(page, step)
+        waited += step
+        status = read_sync_status(page)
+    log(f"Sync status after waiting {waited // 1000}s: {status}")
+    if status is not None and status["unsynced"] > 0:
+        log(f"WARNING: {status['unsynced']} change(s) were still not synced when the run ended.")
+    return status is not None and status["unsynced"] == 0
 
 
 def try_sync_now(page):
@@ -1086,6 +1118,7 @@ def fill_erph_form(page, timetable, lesson):
     close_popup(page)
     log(f"Filling SlotID={clean(timetable.get('SlotID'))}")
 
+    log(f"Tarikh to enter: {timetable.get('Date')} (week {clean(lesson.get('Week'))})")
     fill_textbox(page, "Tarikh", timetable.get("Date"))
     select_time_option(page, "Masa Mula-list-select", timetable.get("StartTime"))
     select_time_option(
@@ -1216,7 +1249,7 @@ def main():
             if IS_CI:
                 try_sync_now(page)
                 save_screenshot(page, "final_state")  # shows what the app looked like at the end
-                pause(page, CI_EXTRA_SYNC_MS)  # nobody presses ENTER on GitHub; set SYNC_WAIT_SECONDS=0 to disable
+                wait_for_sync(page, CI_EXTRA_SYNC_MS)  # nobody presses ENTER on GitHub; SYNC_WAIT_SECONDS=0 skips this wait
             else:
                 input("Browser is kept open for syncing. Verify data, then press ENTER to close Chrome...")
             if failed:
