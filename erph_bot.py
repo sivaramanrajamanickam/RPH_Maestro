@@ -34,7 +34,7 @@ MY_TZ = ZoneInfo("Asia/Kuala_Lumpur")
 PLACEHOLDER_RE = re.compile(r"teacher.*select|guru.*pilih|pilih.*guru", re.I)
 STRONG_MATCH = 0.75   # word overlap that is trusted without asking AI
 OK_MATCH = 0.50       # word overlap accepted when AI is unavailable
-BOT_VERSION = "2026-11-17f"   # printed at the start of every run so you can tell which file is running
+BOT_VERSION = "2026-11-17g"   # printed at the start of every run so you can tell which file is running
 DEBUG_SCREENSHOTS = os.getenv("DEBUG_SCREENSHOTS", "").strip().lower() in ("1", "true", "yes")
 MAX_FAIL_STREAK = 2   # stop the run after this many failed rows in a row (avoids piling up junk records)
 def _sync_wait_ms():
@@ -939,24 +939,55 @@ _SCROLL_JS = """
 """
 
 
+def normalize_week(value):
+    """The app names weeks M1, M2 ... M41. Accept '12', '12.0', 'M12', 'm 12', 'Week 12' and return 'M12'."""
+    text = clean(value)
+    if not text:
+        return ""
+    match = re.fullmatch(r"(?:m|minggu|week|wk)?\s*0*(\d+)(?:\.0+)?", text, flags=re.I)
+    if match:
+        return f"M{int(match.group(1))}"
+    return text
+
+
 def week_pattern(week_value):
     """Matches a week button whose text STARTS with this week. 'M12' never matches 'M120' or 'M1'."""
-    return re.compile(rf"^\s*{re.escape(clean(week_value))}(?!\w)", re.I)
+    return re.compile(rf"^\s*{re.escape(normalize_week(week_value))}(?!\w)", re.I)
 
 
 def week_buttons(page, pattern):
     return page.locator(BUTTON_SELECTOR).filter(has_text=pattern)
 
 
-def wait_for_week_list(page, timeout=8000):
-    """The list of weeks loads a moment after the teacher page opens. Wait until at least one week shows."""
-    deadline = now_seconds() + timeout / 1000
+def expand_week_list(page):
+    """The weeks list is collapsed until the 'arrow' button beside MINGGU is pressed."""
+    try:
+        arrow = page.get_by_role("button", name=re.compile(r"^\s*arrow\s*$", re.I)).first
+        if arrow.count() and arrow.is_visible():
+            click_fast(arrow)
+            pause(page, 1200)
+            log("Expanded the week list (arrow)")
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def wait_for_week_list(page, timeout=12000):
+    """Wait until at least one week button shows. If the list is still collapsed after a moment,
+    press the 'arrow' beside MINGGU once to expand it (only when no week is visible, so it never collapses it)."""
+    start = now_seconds()
+    deadline = start + timeout / 1000
+    expanded = False
     while now_seconds() < deadline:
         try:
             if week_buttons(page, ANY_WEEK_RE).count():
                 return True
         except Exception:
             pass
+        if not expanded and now_seconds() - start > 1.5:
+            expanded = expand_week_list(page)
+            continue
         pause(page, 300)
     return False
 
@@ -1047,7 +1078,7 @@ def open_week_and_start_form(page, week_button, week_value):
 
 def select_week_and_open_final_form(page, week_value):
     """Add a new academic week, save it, then open that week and its RPH form."""
-    week_value = clean(week_value)
+    week_value = normalize_week(week_value)
     if not week_value:
         raise RuntimeError("Week is blank in the Lessons sheet.")
 
@@ -1130,7 +1161,7 @@ def select_week_and_open_final_form(page, week_value):
 def open_existing_week(page, week_value):
     """If this academic week already has an entry (made by an earlier row or run), open it instead of
     adding the week again. Returns False, without touching anything, if the week is not in the list."""
-    week_value = clean(week_value)
+    week_value = normalize_week(week_value)
     if not week_value:
         return False
     wait_for_week_list(page, timeout=8000)
@@ -1408,7 +1439,7 @@ def main():
             for index, (timetable, lesson) in enumerate(jobs, start=1):
                 slot_id = clean(timetable.get("SlotID"))
                 lesson_id = clean(timetable.get("SelectedLessonID"))
-                week = clean(lesson.get("Week"))
+                week = normalize_week(lesson.get("Week"))
                 log("=" * 72)
                 log(f"PROCESSING {index}/{total}: SlotID={slot_id}, LessonID={lesson_id}, Week={week!r}")
                 try:
