@@ -34,7 +34,7 @@ MY_TZ = ZoneInfo("Asia/Kuala_Lumpur")
 PLACEHOLDER_RE = re.compile(r"teacher.*select|guru.*pilih|pilih.*guru", re.I)
 STRONG_MATCH = 0.75   # word overlap that is trusted without asking AI
 OK_MATCH = 0.50       # word overlap accepted when AI is unavailable
-BOT_VERSION = "2026-11-17d"   # printed at the start of every run so you can tell which file is running
+BOT_VERSION = "2026-11-17e"   # printed at the start of every run so you can tell which file is running
 DEBUG_SCREENSHOTS = os.getenv("DEBUG_SCREENSHOTS", "").strip().lower() in ("1", "true", "yes")
 MAX_FAIL_STREAK = 2   # stop the run after this many failed rows in a row (avoids piling up junk records)
 def _sync_wait_ms():
@@ -175,6 +175,27 @@ def visible_button_names(page, limit=25):
     return names[:limit]
 
 
+_STEP = {"n": 0}
+
+
+def debug_step(page, name):
+    """Numbered screenshot of the current screen. Only when debug is on, so normal runs keep exact timing."""
+    if not DEBUG_SCREENSHOTS:
+        return
+    _STEP["n"] += 1
+    save_screenshot(page, f"step_{_STEP['n']:02d}_{name}")
+
+
+def page_header(page):
+    """First few lines of text on screen (the app's title bar etc.), for the log. Never raises."""
+    try:
+        text = page.locator("body").inner_text(timeout=2000)
+        lines = [clean(line) for line in text.split("\n") if clean(line)]
+        return " | ".join(lines[:6])[:160]
+    except Exception:
+        return "?"
+
+
 def read_sync_status(page):
     """Read AppSheet's own 'Sync status' panel, e.g. {'unsynced': 1, 'last': '9 minutes ago'}. None if not shown."""
     try:
@@ -188,9 +209,17 @@ def read_sync_status(page):
     return {"unsynced": int(unsynced.group(1)), "last": last.group(1).strip() if last else "?"}
 
 
+def sync_status_now(page):
+    status = read_sync_status(page)
+    if status is None and try_sync_now(page):  # panel closed: open it again and re-read
+        pause(page, 1500)
+        status = read_sync_status(page)
+    return status
+
+
 def wait_for_sync(page, max_ms):
     """Wait until AppSheet reports 0 unsynced changes (or max_ms passes). Replaces a blind final wait."""
-    status = read_sync_status(page)
+    status = sync_status_now(page)
     log(f"Sync status: {status}")
     waited = 0
     while waited < max_ms:
@@ -200,7 +229,7 @@ def wait_for_sync(page, max_ms):
         step = min(5000, max_ms - waited)
         pause(page, step)
         waited += step
-        status = read_sync_status(page)
+        status = sync_status_now(page)
     log(f"Sync status after waiting {waited // 1000}s: {status}")
     if status is not None and status["unsynced"] > 0:
         log(f"WARNING: {status['unsynced']} change(s) were still not synced when the run ended.")
@@ -868,11 +897,13 @@ def select_week_and_open_final_form(page, week_value):
         close_popup(page)
         raise RuntimeError(f"Could not select week {week_value!r}. Visible options: {visible!r}")
     pause(page, 500)
+    debug_step(page, "week_selected")
 
     save_btn = page.get_by_test_id("footer-button-save").first
     save_btn.wait_for(state="visible", timeout=10000)
     click_fast(save_btn)
     wait_after_save(page)
+    debug_step(page, "after_week_save")
 
     # The app's confirmation/detail route requires the forward action and then
     # the selected week before it exposes the full RPH editor.
@@ -886,6 +917,7 @@ def select_week_and_open_final_form(page, week_value):
             raise RuntimeError("Could not find the post-save forward button.")
         click_fast(buttons.last)
     pause(page, 900)
+    debug_step(page, "after_arrow")
 
     week_button = page.get_by_role("button", name=re.compile(re.escape(week_value), re.I)).first
     try:
@@ -897,14 +929,21 @@ def select_week_and_open_final_form(page, week_value):
             f"After saving the week, no button named {week_value!r} appeared "
             f"(the week may already exist). Buttons on screen: {names}"
         )
+    try:
+        clicked_name = clean(week_button.inner_text(timeout=1000))[:80]
+    except Exception:
+        clicked_name = "?"
     click_fast(week_button)
     pause(page, 900)
+    log(f"Clicked week button {clicked_name!r}. Screen now starts: {page_header(page)}")
+    debug_step(page, "week_page")
 
     create_button = page.get_by_role("button", name=re.compile(r"Catat eRPH Anda|Create RPH", re.I)).first
     create_button.wait_for(state="visible", timeout=10000)
     click_fast(create_button)
     if not wait_for_create_rph_form(page, timeout=15000):
         raise RuntimeError("Final Create RPH form did not appear.")
+    debug_step(page, "rph_form")
 
 
 def open_existing_week(page, week_value):
@@ -967,6 +1006,9 @@ def start_next_rph(page):
     raise RuntimeError(f"Could not start the next RPH. Last error: {last_error}")
 
 
+_AI_CACHE = {}
+
+
 def ai_settings():
     return (
         os.getenv("AI_API_KEY", "").strip(),
@@ -984,6 +1026,10 @@ def ai_choose_option(field_name, wanted, context, option_texts):
     if not option_texts:
         return None, "AI not asked: no options"
     shown = [clean(text)[:200] for text in option_texts[:60]]
+    cache_key = (field_name, clean(wanted).lower(), tuple(shown))
+    if cache_key in _AI_CACHE:
+        log(f"AI answer reused for {field_name} {wanted!r}")
+        return _AI_CACHE[cache_key]
     numbered = "\n".join(f"{i}. {text}" for i, text in enumerate(shown, start=1))
     prompt = (
         "You are helping fill a Malaysian secondary-school lesson plan (eRPH, KSSM curriculum).\n"
@@ -997,7 +1043,7 @@ def ai_choose_option(field_name, wanted, context, option_texts):
     )
     log(f"AI asked ({model}): {field_name} {wanted!r} against {len(shown)} options")
     answer = None
-    for attempt in range(3):
+    for attempt in range(4):
         try:
             request = urllib.request.Request(
                 f"{base_url}/chat/completions",
@@ -1013,9 +1059,9 @@ def ai_choose_option(field_name, wanted, context, option_texts):
             answer = str(data["choices"][0]["message"]["content"] or "").strip()
             break
         except urllib.error.HTTPError as error:
-            if error.code in (429, 503) and attempt < 2:  # provider busy / rate limit: wait, then retry
+            if error.code in (429, 503) and attempt < 3:  # provider busy / rate limit: wait, then retry
                 retry_after = error.headers.get("Retry-After", "") if error.headers else ""
-                wait = min(int(retry_after), 30) if retry_after.isdigit() else 12
+                wait = min(int(retry_after), 45) if retry_after.isdigit() else 15 * (attempt + 1)
                 log(f"AI busy (HTTP {error.code}); waiting {wait}s then trying again")
                 time.sleep(wait)
                 continue
@@ -1026,13 +1072,15 @@ def ai_choose_option(field_name, wanted, context, option_texts):
             return None, f"AI error: {str(error)[:60]}"
     log(f"AI replied for {field_name}: {answer[:60]!r}")
     if "NONE" in answer.upper():
-        return None, f"AI checked {len(shown)} options: no good fit"
+        _AI_CACHE[cache_key] = (None, f"AI checked {len(shown)} options: no good fit")
+        return _AI_CACHE[cache_key]
     match = re.search(r"\d+", answer)
     if not match:
         return None, f"AI reply unclear: {answer[:30]!r}"
     index = int(match.group(0)) - 1
     if 0 <= index < len(shown):
-        return index, ""
+        _AI_CACHE[cache_key] = (index, "")
+        return _AI_CACHE[cache_key]
     return None, "AI picked an invalid number"
 
 
@@ -1069,7 +1117,7 @@ def pick_any_option(page, testid, wanted, field_name, notes, context=""):
     if best is not None and best_score >= STRONG_MATCH:
         chosen, how = best, f"close text match {best_score:.0%}"
     if chosen is None and real:
-        index, ai_status = ai_choose_option(field_name, wanted, context, [item["raw"] for item in real])
+        index, ai_status = ai_choose_option(field_name, wanted_scored, context, [item["raw"] for item in real])
         if index is not None:
             chosen, how = real[index], "AI match"
     suffix = f"; {ai_status}" if ai_status else ""
