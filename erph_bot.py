@@ -34,7 +34,7 @@ MY_TZ = ZoneInfo("Asia/Kuala_Lumpur")
 PLACEHOLDER_RE = re.compile(r"teacher.*select|guru.*pilih|pilih.*guru", re.I)
 STRONG_MATCH = 0.75   # word overlap that is trusted without asking AI
 OK_MATCH = 0.50       # word overlap accepted when AI is unavailable
-BOT_VERSION = "2026-11-17e"   # printed at the start of every run so you can tell which file is running
+BOT_VERSION = "2026-11-17f"   # printed at the start of every run so you can tell which file is running
 DEBUG_SCREENSHOTS = os.getenv("DEBUG_SCREENSHOTS", "").strip().lower() in ("1", "true", "yes")
 MAX_FAIL_STREAK = 2   # stop the run after this many failed rows in a row (avoids piling up junk records)
 def _sync_wait_ms():
@@ -67,6 +67,11 @@ TIMETABLE_REQUIRED_COLUMNS = [
     "SelectedLessonID",
 ]
 TIMETABLE_STATUS_COLUMNS = ["Status", "ProcessedAt", "Message"]
+
+LOGIN_REQUIRED_MESSAGE = (
+    "Google login is required. Locally: set FIRST_RUN_LOGIN = True and run once. "
+    "On GitHub: re-run save_login.py and update the AUTH_STATE_B64 secret."
+)
 
 
 def clean(value):
@@ -466,21 +471,49 @@ def wait_for_any_loading_to_finish(page, timeout=8000):
         pause(page, 200)
 
 
+WEEK_FIELD_TESTIDS = ("MINGGU-list-select", "ID MINGGU-list-select")
+
+
+def week_form_open(page):
+    """True while a form that has the MINGGU (week) selector is on screen."""
+    for testid in WEEK_FIELD_TESTIDS:
+        field = page.get_by_test_id(testid).first
+        try:
+            if field.count() and field.is_visible():
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def wait_for_create_rph_form(page, timeout=15000):
     deadline = now_seconds() + timeout / 1000
-    selectors = [
-        "MINGGU-list-select",
-        "ID MINGGU-list-select",
-    ]
     while now_seconds() < deadline:
-        for testid in selectors:
-            field = page.get_by_test_id(testid).first
-            try:
-                if field.count() and field.is_visible():
-                    return True
-            except Exception:
-                pass
+        if week_form_open(page):
+            return True
         pause(page, 250)
+    return False
+
+
+def wait_for_week_form_closed(page, timeout=10000):
+    deadline = now_seconds() + timeout / 1000
+    while now_seconds() < deadline:
+        if not week_form_open(page):
+            return True
+        pause(page, 300)
+    return False
+
+
+def cancel_open_form(page):
+    """Press Cancel on the form that is open (used if a save is refused, e.g. the week already exists)."""
+    try:
+        button = page.get_by_role("button", name="Cancel", exact=True).first
+        if button.count() and button.is_visible():
+            click_fast(button)
+            pause(page, 800)
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -524,6 +557,20 @@ def click_teacher(page):
     click_fast(card)
     pause(page, 1500)
     log("Opened teacher profile")
+
+
+def go_to_teacher_page(page):
+    """Reload the app and open MY eRPH -> teacher profile (the screen that lists the weeks and has 'Add')."""
+    page.goto(APP_URL, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
+    try:
+        page.wait_for_load_state("networkidle", timeout=10000)
+    except Exception:
+        pass
+    if "accounts.google.com" in page.url.lower():
+        save_screenshot(page, "login_required")
+        raise RuntimeError(LOGIN_REQUIRED_MESSAGE)
+    click_my_erph(page)
+    click_teacher(page)
 
 
 def click_add(page):
@@ -864,13 +911,148 @@ def select_time_option(page, testid, time_value, start_time_value=None):
     return select_list_option(page, testid, time_value, allow_search=True)
 
 
+# ---------------------------------------------------------------------------
+# Week list handling.
+# The "week" is the ACADEMIC week written in the Lessons sheet (e.g. M12). It has nothing to do with the
+# calendar date in the Timetable, so any date can be filed under any academic week.
+# The teacher page lists every week (M41, M40 ... M1) and only draws the rows near the visible part, so an
+# older week such as M12 must be scrolled into view before it can be clicked.
+# ---------------------------------------------------------------------------
+BUTTON_SELECTOR = "button:visible, [role='button']:visible"
+ANY_WEEK_RE = re.compile(r"^\s*M\d+(?!\w)", re.I)
+
+_SCROLL_JS = """
+(mode) => {
+  let moved = 0;
+  for (const el of document.querySelectorAll('*')) {
+    if (el.scrollHeight <= el.clientHeight + 20) continue;
+    const overflow = getComputedStyle(el).overflowY;
+    if (overflow !== 'auto' && overflow !== 'scroll') continue;
+    const box = el.getBoundingClientRect();
+    if (box.width < 50 || box.height < 50) continue;
+    const before = el.scrollTop;
+    el.scrollTop = mode === 'top' ? 0 : before + Math.max(300, el.clientHeight * 0.8);
+    if (el.scrollTop !== before) moved++;
+  }
+  return moved;
+}
+"""
+
+
+def week_pattern(week_value):
+    """Matches a week button whose text STARTS with this week. 'M12' never matches 'M120' or 'M1'."""
+    return re.compile(rf"^\s*{re.escape(clean(week_value))}(?!\w)", re.I)
+
+
+def week_buttons(page, pattern):
+    return page.locator(BUTTON_SELECTOR).filter(has_text=pattern)
+
+
+def wait_for_week_list(page, timeout=8000):
+    """The list of weeks loads a moment after the teacher page opens. Wait until at least one week shows."""
+    deadline = now_seconds() + timeout / 1000
+    while now_seconds() < deadline:
+        try:
+            if week_buttons(page, ANY_WEEK_RE).count():
+                return True
+        except Exception:
+            pass
+        pause(page, 300)
+    return False
+
+
+def scroll_lists(page, mode):
+    """Scroll every scrollable panel on screen ('top' or 'down'). Returns how many actually moved."""
+    try:
+        return int(page.evaluate(_SCROLL_JS, mode) or 0)
+    except Exception:
+        return 0
+
+
+def find_week_button(page, week_value, max_scrolls=40):
+    """Return the visible button for this academic week, scrolling the list as needed. None if not found."""
+    pattern = week_pattern(week_value)
+    matches = week_buttons(page, pattern)
+
+    def current():
+        try:
+            if matches.count():
+                button = matches.first
+                if button.is_visible():
+                    return button
+        except Exception:
+            pass
+        return None
+
+    found = current()
+    if found is not None:
+        return found
+
+    scroll_lists(page, "top")
+    pause(page, 400)
+    found = current()
+    if found is not None:
+        return found
+
+    last_signature, stagnant = None, 0
+    for _ in range(max_scrolls):
+        moved = scroll_lists(page, "down")
+        if not moved:
+            try:  # fallback for lists that only react to a real mouse wheel
+                page.mouse.move(700, 600)
+                page.mouse.wheel(0, 700)
+            except Exception:
+                pass
+        pause(page, 450)
+        found = current()
+        if found is not None:
+            return found
+        try:
+            texts = week_buttons(page, ANY_WEEK_RE).all_inner_texts()
+        except Exception:
+            texts = []
+        signature = (len(texts), texts[0] if texts else "", texts[-1] if texts else "")
+        stagnant = stagnant + 1 if signature == last_signature else 0
+        last_signature = signature
+        if stagnant >= 4:  # the list stopped changing: we reached the end
+            break
+    return None
+
+
+def open_week_and_start_form(page, week_button, week_value):
+    """Click the week, then 'Catat eRPH Anda' / 'Create RPH', and wait for the form."""
+    try:
+        clicked_name = clean(week_button.inner_text(timeout=1000))[:80]
+    except Exception:
+        clicked_name = "?"
+    click_fast(week_button)
+    pause(page, 900)
+    log(f"Clicked week button {clicked_name!r}. Screen now starts: {page_header(page)}")
+    debug_step(page, "week_page")
+
+    create_button = page.get_by_role("button", name=re.compile(r"Catat eRPH Anda|Create RPH", re.I)).first
+    try:
+        create_button.wait_for(state="visible", timeout=10000)
+    except PlaywrightTimeoutError:
+        save_screenshot(page, f"create_button_missing_{week_value}")
+        raise RuntimeError(
+            f"Opened week {week_value!r} but the Create RPH button was not found. "
+            f"Buttons on screen: {visible_button_names(page)}"
+        )
+    click_fast(create_button)
+    if not wait_for_create_rph_form(page, timeout=15000):
+        raise RuntimeError(f"The RPH form did not appear for week {week_value!r}.")
+    debug_step(page, "rph_form")
+
+
 def select_week_and_open_final_form(page, week_value):
+    """Add a new academic week, save it, then open that week and its RPH form."""
     week_value = clean(week_value)
     if not week_value:
         raise RuntimeError("Week is blank in the Lessons sheet.")
 
     week_selector = None
-    for testid in ("MINGGU-list-select", "ID MINGGU-list-select"):
+    for testid in WEEK_FIELD_TESTIDS:
         candidate = page.get_by_test_id(testid).first
         try:
             if candidate.count() and candidate.is_visible():
@@ -905,71 +1087,59 @@ def select_week_and_open_final_form(page, week_value):
     wait_after_save(page)
     debug_step(page, "after_week_save")
 
-    # The app's confirmation/detail route requires the forward action and then
-    # the selected week before it exposes the full RPH editor.
-    arrow = page.get_by_role("button", name=re.compile(r"arrow|next|continue|open", re.I)).first
-    try:
-        arrow.wait_for(state="visible", timeout=5000)
-        click_fast(arrow)
-    except Exception:
-        buttons = page.locator("button:visible, [role='button']:visible")
-        if buttons.count() == 0:
-            raise RuntimeError("Could not find the post-save forward button.")
-        click_fast(buttons.last)
-    pause(page, 900)
-    debug_step(page, "after_arrow")
+    # The week form must be gone before we look for the week button. If it is still open, the save was
+    # refused (for example the week already exists), so cancel it and open the existing week instead.
+    if not wait_for_week_form_closed(page, timeout=10000):
+        log(f"The week form is still open after Save (week {week_value!r} may already exist); cancelling it.")
+        save_screenshot(page, f"week_form_stuck_{week_value}")
+        cancel_open_form(page)
+        if not wait_for_week_form_closed(page, timeout=6000):
+            raise RuntimeError(
+                f"The week form stayed open after Save and could not be cancelled. "
+                f"Buttons on screen: {visible_button_names(page)}"
+            )
 
-    week_button = page.get_by_role("button", name=re.compile(re.escape(week_value), re.I)).first
-    try:
-        week_button.wait_for(state="visible", timeout=10000)
-    except PlaywrightTimeoutError:
+    wait_for_week_list(page, timeout=10000)
+    debug_step(page, "week_list")
+
+    week_button = find_week_button(page, week_value)
+    if week_button is None:
+        # Last resort kept from the older version: some screens need one extra forward click after saving.
+        # Only a button literally named arrow / next / continue is clicked (never 'Open File').
+        try:
+            forward = page.get_by_role("button", name=re.compile(r"^\s*(arrow|next|continue)\s*$", re.I)).first
+            if forward.count() and forward.is_visible():
+                click_fast(forward)
+                pause(page, 900)
+                wait_for_week_list(page, timeout=6000)
+                debug_step(page, "after_arrow")
+                week_button = find_week_button(page, week_value)
+        except Exception:
+            pass
+    if week_button is None:
         names = visible_button_names(page)
         save_screenshot(page, f"week_button_missing_{week_value}")
         raise RuntimeError(
-            f"After saving the week, no button named {week_value!r} appeared "
-            f"(the week may already exist). Buttons on screen: {names}"
+            f"After saving, week {week_value!r} was not found in the week list even after scrolling. "
+            f"Buttons on screen: {names}"
         )
-    try:
-        clicked_name = clean(week_button.inner_text(timeout=1000))[:80]
-    except Exception:
-        clicked_name = "?"
-    click_fast(week_button)
-    pause(page, 900)
-    log(f"Clicked week button {clicked_name!r}. Screen now starts: {page_header(page)}")
-    debug_step(page, "week_page")
 
-    create_button = page.get_by_role("button", name=re.compile(r"Catat eRPH Anda|Create RPH", re.I)).first
-    create_button.wait_for(state="visible", timeout=10000)
-    click_fast(create_button)
-    if not wait_for_create_rph_form(page, timeout=15000):
-        raise RuntimeError("Final Create RPH form did not appear.")
-    debug_step(page, "rph_form")
+    open_week_and_start_form(page, week_button, week_value)
 
 
 def open_existing_week(page, week_value):
-    """If this week already has an entry (e.g. created by an earlier row/run), open it instead of
-    adding the week again. Returns False, without touching anything, if no such entry is visible."""
+    """If this academic week already has an entry (made by an earlier row or run), open it instead of
+    adding the week again. Returns False, without touching anything, if the week is not in the list."""
     week_value = clean(week_value)
     if not week_value:
         return False
-    button = page.get_by_role("button", name=re.compile(re.escape(week_value), re.I)).first
-    try:
-        if button.count() == 0 or not button.is_visible():
-            if DEBUG_SCREENSHOTS:
-                log(f"No existing {week_value!r} week button. Buttons on screen: {visible_button_names(page)}")
-            return False
-    except Exception:
+    wait_for_week_list(page, timeout=8000)
+    button = find_week_button(page, week_value, max_scrolls=40)
+    if button is None:
+        if DEBUG_SCREENSHOTS:
+            log(f"No existing {week_value!r} week button. Buttons on screen: {visible_button_names(page)}")
         return False
-    click_fast(button)
-    pause(page, 900)
-    create_button = page.get_by_role("button", name=re.compile(r"Catat eRPH Anda|Create RPH", re.I)).first
-    try:
-        create_button.wait_for(state="visible", timeout=10000)
-    except Exception:
-        raise RuntimeError(f"Opened the existing week {week_value!r} but the Create RPH button was not found.")
-    click_fast(create_button)
-    if not wait_for_create_rph_form(page, timeout=15000):
-        raise RuntimeError("Final Create RPH form did not appear (existing week).")
+    open_week_and_start_form(page, button, week_value)
     log(f"Opened existing week {week_value!r}")
     return True
 
@@ -1166,7 +1336,7 @@ def fill_erph_form(page, timetable, lesson):
     close_popup(page)
     log(f"Filling SlotID={clean(timetable.get('SlotID'))}")
 
-    log(f"Tarikh to enter: {timetable.get('Date')} (week {clean(lesson.get('Week'))})")
+    log(f"Tarikh to enter: {timetable.get('Date')} (academic week {clean(lesson.get('Week'))})")
     fill_textbox(page, "Tarikh", timetable.get("Date"))
     select_time_option(page, "Masa Mula-list-select", timetable.get("StartTime"))
     select_time_option(
@@ -1228,35 +1398,39 @@ def main():
                 input("Log in manually in Chrome, then press ENTER here to close the test run...")
                 return
 
-            page.goto(APP_URL, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
-            try:
-                page.wait_for_load_state("networkidle", timeout=10000)
-            except Exception:
-                pass
-            if "accounts.google.com" in page.url.lower():
-                save_screenshot(page, "login_required")
-                raise RuntimeError(
-                    "Google login is required. Locally: set FIRST_RUN_LOGIN = True and run once. "
-                    "On GitHub: re-run save_login.py and update the AUTH_STATE_B64 secret."
-                )
-
-            click_my_erph(page)
-            click_teacher(page)
+            go_to_teacher_page(page)
 
             total = len(jobs)
-            needs_full_start = True
+            needs_full_start = True     # True = the next row must open its academic week from the teacher page
+            current_week = None         # academic week whose RPH form we are currently working in
+            at_teacher_page = True
             fail_streak = 0
             for index, (timetable, lesson) in enumerate(jobs, start=1):
                 slot_id = clean(timetable.get("SlotID"))
                 lesson_id = clean(timetable.get("SelectedLessonID"))
+                week = clean(lesson.get("Week"))
                 log("=" * 72)
-                log(f"PROCESSING {index}/{total}: SlotID={slot_id}, LessonID={lesson_id}")
+                log(f"PROCESSING {index}/{total}: SlotID={slot_id}, LessonID={lesson_id}, Week={week!r}")
                 try:
+                    # A different academic week needs its own entry, whatever the date is.
+                    if not needs_full_start and week != current_week:
+                        log(f"Academic week changes {current_week!r} -> {week!r}; returning to the teacher page.")
+                        try_sync_now(page)
+                        pause(page, 3000)
+                        go_to_teacher_page(page)
+                        at_teacher_page = True
+                        needs_full_start = True
+
                     if needs_full_start:
-                        if not open_existing_week(page, lesson.get("Week")):
+                        if not at_teacher_page:
+                            go_to_teacher_page(page)
+                            at_teacher_page = True
+                        if not open_existing_week(page, week):
                             click_add(page)
-                            select_week_and_open_final_form(page, lesson.get("Week"))
+                            select_week_and_open_final_form(page, week)
+                        at_teacher_page = False
                         needs_full_start = False
+                        current_week = week
                     else:
                         start_next_rph(page)
 
@@ -1279,10 +1453,11 @@ def main():
                     update_timetable_status(slot_id, STATUS_FAILED, message)
                     close_popup(page)
                     needs_full_start = True
+                    current_week = None
+                    at_teacher_page = False
                     try:  # go back to the teacher screen so the next row starts clean
-                        page.goto(APP_URL, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
-                        click_my_erph(page)
-                        click_teacher(page)
+                        go_to_teacher_page(page)
+                        at_teacher_page = True
                     except Exception as recover_error:
                         log(f"Recovery after failure did not complete: {recover_error}")
                     if fail_streak >= MAX_FAIL_STREAK:
