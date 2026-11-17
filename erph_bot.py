@@ -34,7 +34,7 @@ MY_TZ = ZoneInfo("Asia/Kuala_Lumpur")
 PLACEHOLDER_RE = re.compile(r"teacher.*select|guru.*pilih|pilih.*guru", re.I)
 STRONG_MATCH = 0.75   # word overlap that is trusted without asking AI
 OK_MATCH = 0.50       # word overlap accepted when AI is unavailable
-BOT_VERSION = "2026-11-17g"   # printed at the start of every run so you can tell which file is running
+BOT_VERSION = "2026-11-17h"   # printed at the start of every run so you can tell which file is running
 DEBUG_SCREENSHOTS = os.getenv("DEBUG_SCREENSHOTS", "").strip().lower() in ("1", "true", "yes")
 MAX_FAIL_STREAK = 2   # stop the run after this many failed rows in a row (avoids piling up junk records)
 def _sync_wait_ms():
@@ -952,25 +952,45 @@ def normalize_week(value):
 
 def week_pattern(week_value):
     """Matches a week button whose text STARTS with this week. 'M12' never matches 'M120' or 'M1'."""
-    return re.compile(rf"^\s*{re.escape(normalize_week(week_value))}(?!\w)", re.I)
+    number = re.fullmatch(r"M(\d+)", normalize_week(week_value), flags=re.I)
+    core = rf"M?{number.group(1)}" if number else re.escape(normalize_week(week_value))
+    return re.compile(rf"^\s*{core}(?!\w)", re.I)
 
 
 def week_buttons(page, pattern):
     return page.locator(BUTTON_SELECTOR).filter(has_text=pattern)
 
 
+FORWARD_RE = re.compile(r"arrow|next|continue|open", re.I)   # exactly what the original bot pressed after saving
+OPEN_FILE_RE = re.compile(r"open file", re.I)
+
+
 def expand_week_list(page):
-    """The weeks list is collapsed until the 'arrow' button beside MINGGU is pressed."""
+    """The weeks list stays hidden until the 'arrow' button beside MINGGU is pressed. This is the same
+    click the original bot made after saving (first button matching arrow|next|continue|open), except
+    that the 'Open File (LINK)' buttons inside the list are never chosen."""
     try:
-        arrow = page.get_by_role("button", name=re.compile(r"^\s*arrow\s*$", re.I)).first
-        if arrow.count() and arrow.is_visible():
-            click_fast(arrow)
+        button = page.get_by_role("button", name=FORWARD_RE).filter(has_not_text=OPEN_FILE_RE).first
+        if button.count() and button.is_visible():
+            label = clean(button.inner_text(timeout=1000) or button.get_attribute("aria-label") or "")
+            click_fast(button)
             pause(page, 1200)
-            log("Expanded the week list (arrow)")
+            log(f"Pressed {label!r} to show the week list")
             return True
-    except Exception:
-        pass
+    except Exception as error:
+        log(f"Could not press the week-list arrow: {error}")
     return False
+
+
+def week_names_summary(page):
+    """How many week buttons exist in the page and which ones (for the log). Never raises."""
+    try:
+        texts = [clean(t)[:6] for t in week_buttons(page, ANY_WEEK_RE).all_inner_texts()]
+    except Exception:
+        texts = []
+    if not texts:
+        return "no week buttons in the page"
+    return f"{len(texts)} week buttons in the page, from {texts[0]!r} to {texts[-1]!r}: {texts[:60]}"
 
 
 def wait_for_week_list(page, timeout=12000):
@@ -979,15 +999,21 @@ def wait_for_week_list(page, timeout=12000):
     start = now_seconds()
     deadline = start + timeout / 1000
     expanded = False
+    synced = False
     while now_seconds() < deadline:
         try:
             if week_buttons(page, ANY_WEEK_RE).count():
                 return True
         except Exception:
             pass
-        if not expanded and now_seconds() - start > 1.5:
+        elapsed = now_seconds() - start
+        if not expanded and elapsed > 1.5:
             expanded = expand_week_list(page)
             continue
+        if expanded and not synced and elapsed > timeout / 1000 * 0.6:
+            synced = True          # the list can stay empty until AppSheet has synced the new week
+            try_sync_now(page)
+            pause(page, 1500)
         pause(page, 300)
     return False
 
@@ -1130,29 +1156,16 @@ def select_week_and_open_final_form(page, week_value):
                 f"Buttons on screen: {visible_button_names(page)}"
             )
 
-    wait_for_week_list(page, timeout=10000)
+    wait_for_week_list(page, timeout=14000)
+    log(f"After saving: {week_names_summary(page)}")
     debug_step(page, "week_list")
 
     week_button = find_week_button(page, week_value)
     if week_button is None:
-        # Last resort kept from the older version: some screens need one extra forward click after saving.
-        # Only a button literally named arrow / next / continue is clicked (never 'Open File').
-        try:
-            forward = page.get_by_role("button", name=re.compile(r"^\s*(arrow|next|continue)\s*$", re.I)).first
-            if forward.count() and forward.is_visible():
-                click_fast(forward)
-                pause(page, 900)
-                wait_for_week_list(page, timeout=6000)
-                debug_step(page, "after_arrow")
-                week_button = find_week_button(page, week_value)
-        except Exception:
-            pass
-    if week_button is None:
-        names = visible_button_names(page)
         save_screenshot(page, f"week_button_missing_{week_value}")
         raise RuntimeError(
             f"After saving, week {week_value!r} was not found in the week list even after scrolling. "
-            f"Buttons on screen: {names}"
+            f"{week_names_summary(page)}. Buttons on screen: {visible_button_names(page)}"
         )
 
     open_week_and_start_form(page, week_button, week_value)
@@ -1167,8 +1180,7 @@ def open_existing_week(page, week_value):
     wait_for_week_list(page, timeout=8000)
     button = find_week_button(page, week_value, max_scrolls=40)
     if button is None:
-        if DEBUG_SCREENSHOTS:
-            log(f"No existing {week_value!r} week button. Buttons on screen: {visible_button_names(page)}")
+        log(f"No existing {week_value!r} entry yet ({week_names_summary(page)}); it will be added.")
         return False
     open_week_and_start_form(page, button, week_value)
     log(f"Opened existing week {week_value!r}")
