@@ -2,6 +2,11 @@ name: Fill eRPH
 
 on:
   workflow_dispatch:          # the "Run workflow" button in the Actions tab
+    inputs:
+      debug:
+        description: "Troubleshooting: save a screenshot at every key step"
+        type: boolean
+        default: false
   # schedule:                 # optional: uncomment to run automatically
   #   - cron: "0 14 * * 0"    # every Sunday 22:00 Malaysia time (cron is in UTC)
 
@@ -31,6 +36,7 @@ jobs:
         env:
           GSHEET_ID: ${{ secrets.GSHEET_ID }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          DEBUG_SCREENSHOTS: ${{ inputs.debug && '1' || vars.DEBUG_SCREENSHOTS }}   # tick-box on Run workflow, or a repo variable
           SYNC_WAIT_SECONDS: ${{ vars.SYNC_WAIT_SECONDS }}   # optional: extra seconds to let AppSheet sync before closing
           # Optional AI matching (any OpenAI-compatible provider): OFF unless all three are set
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
