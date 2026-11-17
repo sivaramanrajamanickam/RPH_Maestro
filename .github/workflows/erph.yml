@@ -31,6 +31,7 @@ jobs:
         env:
           GSHEET_ID: ${{ secrets.GSHEET_ID }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          SYNC_WAIT_SECONDS: ${{ vars.SYNC_WAIT_SECONDS }}   # optional: extra seconds to let AppSheet sync before closing
           # Optional AI matching (any OpenAI-compatible provider): OFF unless all three are set
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
           AI_MODEL: ${{ vars.AI_MODEL }}
