@@ -34,6 +34,8 @@ MY_TZ = ZoneInfo("Asia/Kuala_Lumpur")
 PLACEHOLDER_RE = re.compile(r"teacher.*select|guru.*pilih|pilih.*guru", re.I)
 STRONG_MATCH = 0.75   # word overlap that is trusted without asking AI
 OK_MATCH = 0.50       # word overlap accepted when AI is unavailable
+BOT_VERSION = "2026-11-17c"   # printed at the start of every run so you can tell which file is running
+DEBUG_SCREENSHOTS = os.getenv("DEBUG_SCREENSHOTS", "").strip().lower() in ("1", "true", "yes")
 MAX_FAIL_STREAK = 2   # stop the run after this many failed rows in a row (avoids piling up junk records)
 def _sync_wait_ms():
     try:
@@ -156,6 +158,21 @@ def normalize_excel_date(value):
         except Exception:
             pass
     return clean(value)
+
+
+def visible_button_names(page, limit=25):
+    """Names of the buttons currently on screen (for diagnosing a stuck step). Never raises."""
+    names = []
+    try:
+        items = page.locator("button:visible, [role='button']:visible")
+        for i in range(min(items.count(), 40)):
+            item = items.nth(i)
+            text = clean(item.inner_text(timeout=500) or item.get_attribute("aria-label") or "")
+            if text:
+                names.append(text[:40])
+    except Exception:
+        pass
+    return names[:limit]
 
 
 def try_sync_now(page):
@@ -839,7 +856,15 @@ def select_week_and_open_final_form(page, week_value):
     pause(page, 900)
 
     week_button = page.get_by_role("button", name=re.compile(re.escape(week_value), re.I)).first
-    week_button.wait_for(state="visible", timeout=10000)
+    try:
+        week_button.wait_for(state="visible", timeout=10000)
+    except PlaywrightTimeoutError:
+        names = visible_button_names(page)
+        save_screenshot(page, f"week_button_missing_{week_value}")
+        raise RuntimeError(
+            f"After saving the week, no button named {week_value!r} appeared "
+            f"(the week may already exist). Buttons on screen: {names}"
+        )
     click_fast(week_button)
     pause(page, 900)
 
@@ -859,6 +884,8 @@ def open_existing_week(page, week_value):
     button = page.get_by_role("button", name=re.compile(re.escape(week_value), re.I)).first
     try:
         if button.count() == 0 or not button.is_visible():
+            if DEBUG_SCREENSHOTS:
+                log(f"No existing {week_value!r} week button. Buttons on screen: {visible_button_names(page)}")
             return False
     except Exception:
         return False
@@ -882,6 +909,8 @@ def click_save(page):
     click_fast(button)
     wait_after_save(page)
     log("RPH saved")
+    if DEBUG_SCREENSHOTS:  # off by default; shows what the app displays right after each save
+        save_screenshot(page, f"saved_{int(time.time())}")
 
 
 def start_next_rph(page):
@@ -1102,6 +1131,7 @@ def main():
     if not jobs:
         return
     failed = 0
+    log(f"Bot version {BOT_VERSION} | final wait {CI_EXTRA_SYNC_MS // 1000}s | debug screenshots {'ON' if DEBUG_SCREENSHOTS else 'OFF'}")
     _key, _model, _url = ai_settings()
     _missing = [name for name, value in (("AI_API_KEY", _key), ("AI_MODEL", _model), ("AI_BASE_URL", _url)) if not value]
     log(f"AI matching: ON (model {_model})" if not _missing else f"AI matching: OFF (not set: {', '.join(_missing)})")
