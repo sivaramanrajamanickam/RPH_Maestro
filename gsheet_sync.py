@@ -6,11 +6,27 @@ Enabled only when both env vars are set:
 """
 import json
 import os
+from datetime import datetime, timedelta
 
 import gspread
 from openpyxl import Workbook
 
 _sheet = None
+
+
+def _as_date(raw, shown):
+    """Return a real datetime for a Date cell, or None to keep the text as shown.
+    Sheets dates are numbers (days since 1899-12-30): unambiguous, whatever the display format.
+    Text dates are only accepted as yyyy-mm-dd or dd/mm/yyyy (day first, as in Malaysia)."""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        return datetime(1899, 12, 30) + timedelta(days=int(raw))
+    text = str(shown).strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            pass
+    return None
 
 
 def enabled():
@@ -47,11 +63,29 @@ def pull(excel_path, lesson_tab, timetable_tab, status_columns):
                 )
                 values[0] = list(values[0]) + missing
                 print(f"Added {missing} to the Google Sheet Timetable header.", flush=True)
+        date_col = None
+        raw_values = None
+        if tab == timetable_tab and values:
+            header = [h.strip() for h in values[0]]
+            if "Date" in header:
+                date_col = header.index("Date")
+                try:
+                    raw_values = ws.get_all_values(value_render_option="UNFORMATTED_VALUE")
+                except Exception as error:
+                    raise RuntimeError(f"Could not read the Date column safely: {error}")
         out = wb.create_sheet(tab)
         for r, row in enumerate(values, start=1):
             for c, cell in enumerate(row, start=1):
-                if cell != "":
-                    out.cell(row=r, column=c, value=cell)
+                if cell == "":
+                    continue
+                if date_col is not None and r > 1 and c - 1 == date_col:
+                    raw = raw_values[r - 1][c - 1] if r - 1 < len(raw_values) and c - 1 < len(raw_values[r - 1]) else cell
+                    parsed = _as_date(raw, cell)
+                    if parsed is not None:
+                        target = out.cell(row=r, column=c, value=parsed)
+                        target.number_format = "yyyy-mm-dd"
+                        continue
+                out.cell(row=r, column=c, value=cell)
     wb.save(excel_path)
     print(f"Pulled '{lesson_tab}' and '{timetable_tab}' from Google Sheets.", flush=True)
 
