@@ -5,6 +5,7 @@ import re
 import sys
 import time
 import unicodedata
+import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -34,7 +35,14 @@ PLACEHOLDER_RE = re.compile(r"teacher.*select|guru.*pilih|pilih.*guru", re.I)
 STRONG_MATCH = 0.75   # word overlap that is trusted without asking AI
 OK_MATCH = 0.50       # word overlap accepted when AI is unavailable
 MAX_FAIL_STREAK = 2   # stop the run after this many failed rows in a row (avoids piling up junk records)
-CI_EXTRA_SYNC_MS = 10000                # only the final wait before the browser closes on GitHub
+def _sync_wait_ms():
+    try:
+        return max(0, int(os.getenv("SYNC_WAIT_SECONDS") or 60)) * 1000
+    except ValueError:
+        return 60000
+
+
+CI_EXTRA_SYNC_MS = _sync_wait_ms()      # extra wait before the browser closes on GitHub (nobody presses ENTER)
 
 FIRST_RUN_LOGIN = False
 DEBUG_MODE = False
@@ -148,6 +156,19 @@ def normalize_excel_date(value):
         except Exception:
             pass
     return clean(value)
+
+
+def try_sync_now(page):
+    """Best effort: press AppSheet's own Sync button if one is visible. Harmless if there is none."""
+    try:
+        button = page.get_by_role("button", name=re.compile(r"^\s*sync\b", re.I)).first
+        if button.count() and button.is_visible():
+            click_fast(button)
+            log("Pressed Sync")
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def save_screenshot(page, name):
@@ -914,22 +935,34 @@ def ai_choose_option(field_name, wanted, context, option_texts):
         "Reply NONE if no option is a genuinely good fit. Do not guess."
     )
     log(f"AI asked ({model}): {field_name} {wanted!r} against {len(shown)} options")
-    try:
-        request = urllib.request.Request(
-            f"{base_url}/chat/completions",
-            data=json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}]}).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-                "User-Agent": "erph-bot/1.0",
-            },
-        )
-        with urllib.request.urlopen(request, timeout=30) as response:
-            data = json.load(response)
-        answer = str(data["choices"][0]["message"]["content"] or "").strip()
-    except Exception as error:
-        log(f"AI matching skipped for {field_name}: {error}")
-        return None, f"AI error: {str(error)[:60]}"
+    answer = None
+    for attempt in range(3):
+        try:
+            request = urllib.request.Request(
+                f"{base_url}/chat/completions",
+                data=json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}]}).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {api_key}",
+                    "User-Agent": "erph-bot/1.0",
+                },
+            )
+            with urllib.request.urlopen(request, timeout=30) as response:
+                data = json.load(response)
+            answer = str(data["choices"][0]["message"]["content"] or "").strip()
+            break
+        except urllib.error.HTTPError as error:
+            if error.code in (429, 503) and attempt < 2:  # provider busy / rate limit: wait, then retry
+                retry_after = error.headers.get("Retry-After", "") if error.headers else ""
+                wait = min(int(retry_after), 30) if retry_after.isdigit() else 12
+                log(f"AI busy (HTTP {error.code}); waiting {wait}s then trying again")
+                time.sleep(wait)
+                continue
+            log(f"AI matching skipped for {field_name}: {error}")
+            return None, f"AI error: {str(error)[:60]}"
+        except Exception as error:
+            log(f"AI matching skipped for {field_name}: {error}")
+            return None, f"AI error: {str(error)[:60]}"
     log(f"AI replied for {field_name}: {answer[:60]!r}")
     if "NONE" in answer.upper():
         return None, f"AI checked {len(shown)} options: no good fit"
@@ -1151,7 +1184,9 @@ def main():
             log("All entries filled! Allowing 5s initial buffer for AppSheet sync...")
             pause(page, 5000)
             if IS_CI:
-                pause(page, CI_EXTRA_SYNC_MS)  # nobody presses ENTER on GitHub; set to 0 to disable
+                try_sync_now(page)
+                save_screenshot(page, "final_state")  # shows what the app looked like at the end
+                pause(page, CI_EXTRA_SYNC_MS)  # nobody presses ENTER on GitHub; set SYNC_WAIT_SECONDS=0 to disable
             else:
                 input("Browser is kept open for syncing. Verify data, then press ENTER to close Chrome...")
             if failed:
