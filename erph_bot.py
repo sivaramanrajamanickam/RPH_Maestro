@@ -34,17 +34,20 @@ MY_TZ = ZoneInfo("Asia/Kuala_Lumpur")
 PLACEHOLDER_RE = re.compile(r"teacher.*select|guru.*pilih|pilih.*guru", re.I)
 STRONG_MATCH = 0.75   # word overlap that is trusted without asking AI
 OK_MATCH = 0.50       # word overlap accepted when AI is unavailable
-BOT_VERSION = "2026-11-18a"   # printed at the start of every run so you can tell which file is running
+BOT_VERSION = "2026-11-18b"   # printed at the start of every run so you can tell which file is running
 DEBUG_SCREENSHOTS = os.getenv("DEBUG_SCREENSHOTS", "").strip().lower() in ("1", "true", "yes")
 MAX_FAIL_STREAK = 2   # stop the run after this many failed rows in a row (avoids piling up junk records)
+SYNC_STALL_RESEND_MS = 30000   # if the unsynced count does not drop for this long, press Sync again
+
+
 def _sync_wait_ms():
     try:
-        return max(0, int(os.getenv("SYNC_WAIT_SECONDS") or 60)) * 1000
+        return max(0, int(os.getenv("SYNC_WAIT_SECONDS") or 180)) * 1000
     except ValueError:
-        return 60000
+        return 180000
 
 
-CI_EXTRA_SYNC_MS = _sync_wait_ms()      # extra wait before the browser closes on GitHub (nobody presses ENTER)
+CI_EXTRA_SYNC_MS = _sync_wait_ms()      # max wait for sync before the browser closes on GitHub (nobody presses ENTER)
 
 FIRST_RUN_LOGIN = False
 DEBUG_MODE = False
@@ -223,10 +226,15 @@ def sync_status_now(page):
 
 
 def wait_for_sync(page, max_ms):
-    """Wait until AppSheet reports 0 unsynced changes (or max_ms passes). Replaces a blind final wait."""
+    """Wait until AppSheet reports 0 unsynced changes (or max_ms passes). Replaces a blind final wait.
+    If the unsynced count does not drop for SYNC_STALL_RESEND_MS, press Sync again (a single press is
+    sometimes ignored while AppSheet is still busy saving the last form).
+    Returns True only when the count reached 0."""
     status = sync_status_now(page)
     log(f"Sync status: {status}")
     waited = 0
+    last_count = status["unsynced"] if status is not None else None
+    stalled_ms = 0
     while waited < max_ms:
         if status is not None and status["unsynced"] == 0:
             log("All changes are synced.")
@@ -235,6 +243,16 @@ def wait_for_sync(page, max_ms):
         pause(page, step)
         waited += step
         status = sync_status_now(page)
+        count = status["unsynced"] if status is not None else None
+        if count is not None and count == last_count:
+            stalled_ms += step
+            if stalled_ms >= SYNC_STALL_RESEND_MS:
+                log(f"Sync made no progress for {stalled_ms // 1000}s ({status}); pressing Sync again.")
+                try_sync_now(page)
+                stalled_ms = 0
+        else:
+            stalled_ms = 0
+        last_count = count
     log(f"Sync status after waiting {waited // 1000}s: {status}")
     if status is not None and status["unsynced"] > 0:
         log(f"WARNING: {status['unsynced']} change(s) were still not synced when the run ended.")
@@ -1444,7 +1462,8 @@ def main():
     if not jobs:
         return
     failed = 0
-    log(f"Bot version {BOT_VERSION} | final wait {CI_EXTRA_SYNC_MS // 1000}s | debug screenshots {'ON' if DEBUG_SCREENSHOTS else 'OFF'}")
+    sync_failed = False
+    log(f"Bot version {BOT_VERSION} | max sync wait {CI_EXTRA_SYNC_MS // 1000}s | debug screenshots {'ON' if DEBUG_SCREENSHOTS else 'OFF'}")
     _key, _model, _url = ai_settings()
     _missing = [name for name, value in (("AI_API_KEY", _key), ("AI_MODEL", _model), ("AI_BASE_URL", _url)) if not value]
     log(f"AI matching: ON (model {_model})" if not _missing else f"AI matching: OFF (not set: {', '.join(_missing)})")
@@ -1534,11 +1553,16 @@ def main():
             if IS_CI:
                 try_sync_now(page)
                 save_screenshot(page, "final_state")  # shows what the app looked like at the end
-                wait_for_sync(page, CI_EXTRA_SYNC_MS)  # nobody presses ENTER on GitHub; SYNC_WAIT_SECONDS=0 skips this wait
+                if CI_EXTRA_SYNC_MS > 0:               # SYNC_WAIT_SECONDS=0 skips this wait
+                    if not wait_for_sync(page, CI_EXTRA_SYNC_MS):
+                        sync_failed = True
+                        save_screenshot(page, "sync_failed_state")
+                        log("ERROR: AppSheet did not finish syncing. Some entries may be missing on the site.")
             else:
                 input("Browser is kept open for syncing. Verify data, then press ENTER to close Chrome...")
             if failed:
                 log(f"{failed} row(s) FAILED. See the Message column in Timetable.")
+            if failed or sync_failed:
                 sys.exit(1)
 
         except PlaywrightTimeoutError as error:
