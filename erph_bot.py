@@ -7,7 +7,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, time as dtime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -34,7 +34,7 @@ MY_TZ = ZoneInfo("Asia/Kuala_Lumpur")
 PLACEHOLDER_RE = re.compile(r"teacher.*select|guru.*pilih|pilih.*guru", re.I)
 STRONG_MATCH = 0.75   # word overlap that is trusted without asking AI
 OK_MATCH = 0.50       # word overlap accepted when AI is unavailable
-BOT_VERSION = "2026-11-17h"   # printed at the start of every run so you can tell which file is running
+BOT_VERSION = "2026-11-18a"   # printed at the start of every run so you can tell which file is running
 DEBUG_SCREENSHOTS = os.getenv("DEBUG_SCREENSHOTS", "").strip().lower() in ("1", "true", "yes")
 MAX_FAIL_STREAK = 2   # stop the run after this many failed rows in a row (avoids piling up junk records)
 def _sync_wait_ms():
@@ -860,13 +860,28 @@ def select_sp(page, value, testid, field_name):
 
 
 def parse_time(value):
-    text = clean(value).lower()
-    match = re.search(r"(\d{1,2})[:.](\d{2})\s*(am|pm)?", text)
-    if not match:
+    """Any time value -> (hour, minute) in 24h, or None.
+    Accepts text (7.40, 7:40, 07:40, 1.20, 1:20pm), Excel/pandas time or datetime cells, and numbers
+    (7.4 = a time typed as 7.40 into a number cell; 0.3194 = a real time value as a fraction of a day).
+    School times without am/pm: hours 1-6 are afternoon (1.20 = 13:20)."""
+    if isinstance(value, (datetime, dtime)):      # pandas Timestamp is a datetime
+        hour, minute, suffix = value.hour, value.minute, None
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        if value != value:                          # NaN
+            return None
+        if value >= 1:                              # typed 7.40 -> stored 7.4 (hours.minutes)
+            hour = int(value + 1e-9)
+            minute = int(round((value - hour) * 100))
+        else:                                       # real time value (fraction of a day)
+            hour, minute = divmod(int(round(value * 1440)), 60)
+        suffix = None
+    else:
+        match = re.search(r"(\d{1,2})[:.](\d{2})\s*(am|pm)?", clean(value).lower())
+        if not match:
+            return None
+        hour, minute, suffix = int(match.group(1)), int(match.group(2)), match.group(3)
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
         return None
-    hour = int(match.group(1))
-    minute = int(match.group(2))
-    suffix = match.group(3)
     if suffix == "pm" and hour != 12:
         hour += 12
     elif suffix == "am" and hour == 12:
@@ -881,7 +896,7 @@ def select_time_option(page, testid, time_value, start_time_value=None):
     if requested is None:
         return select_list_option(page, testid, time_value, allow_search=True)
     requested_minutes = requested[0] * 60 + requested[1]
-    start = parse_time(start_time_value) if start_time_value else None
+    start = parse_time(start_time_value) if start_time_value is not None else None
     start_minutes = start[0] * 60 + start[1] if start else None
 
     close_popup(page)
@@ -907,8 +922,12 @@ def select_time_option(page, testid, time_value, start_time_value=None):
         log(f"{testid}: selected {candidates[0]['raw']!r}")
         return True
 
+    # Never guess a time with a text match ("7.40" would also match "17.40"): fail the row with a clear message.
+    shown = [item["raw"] for item in collect_visible_option_buttons(root)][:30]
     close_popup(page)
-    return select_list_option(page, testid, time_value, allow_search=True)
+    raise RuntimeError(
+        f"{testid}: no option equals {time_value!r} ({requested[0]:02d}:{requested[1]:02d}). Visible: {shown!r}"
+    )
 
 
 # ---------------------------------------------------------------------------
