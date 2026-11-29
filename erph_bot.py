@@ -34,7 +34,7 @@ MY_TZ = ZoneInfo("Asia/Kuala_Lumpur")
 PLACEHOLDER_RE = re.compile(r"teacher.*select|guru.*pilih|pilih.*guru", re.I)
 STRONG_MATCH = 0.75   # word overlap that is trusted without asking AI
 OK_MATCH = 0.50       # word overlap accepted when AI is unavailable
-BOT_VERSION = "2026-11-29a"   # printed at the start of every run so you can tell which file is running
+BOT_VERSION = "2026-11-29b"   # printed at the start of every run so you can tell which file is running
 DEBUG_SCREENSHOTS = os.getenv("DEBUG_SCREENSHOTS", "").strip().lower() in ("1", "true", "yes")
 MAX_FAIL_STREAK = 2   # stop the run after this many failed rows in a row (avoids piling up junk records)
 SYNC_STALL_RESEND_MS = 30000   # if the unsynced count does not drop for this long, press Sync again
@@ -219,7 +219,23 @@ def read_sync_status(page):
         return {"unsynced": int(unsynced.group(1)), "last": last}
     if re.search(r"Sync complete", text, re.I):
         return {"unsynced": 0, "last": last}
+    if re.search(r"Syncing", text, re.I):
+        # AppSheet is busy right now and shows no count. This is NOT 'panel closed': do not press Sync again.
+        return {"unsynced": None, "busy": True, "last": last}
     return None
+
+
+def sync_panel_snapshot(page):
+    """A few lines of the Sync status panel text, for the log when the status cannot be read. Never raises."""
+    try:
+        text = page.locator("body").inner_text(timeout=2000)
+        lines = [clean(line) for line in text.split("\n") if clean(line)]
+        if "Sync status" in lines:
+            start = lines.index("Sync status")
+            return " | ".join(lines[start:start + 6])[:200]
+        return "panel not open; page starts: " + " | ".join(lines[:4])[:150]
+    except Exception:
+        return "?"
 
 
 def sync_status_now(page):
@@ -232,24 +248,28 @@ def sync_status_now(page):
 
 def wait_for_sync(page, max_ms):
     """Wait until AppSheet reports 0 unsynced changes (or max_ms passes). Replaces a blind final wait.
-    If the unsynced count does not drop for SYNC_STALL_RESEND_MS, press Sync again (a single press is
-    sometimes ignored while AppSheet is still busy saving the last form).
+    While AppSheet says 'Syncing...' the bot only waits (pressing Sync again could restart or close it).
+    If the unsynced count does not drop for SYNC_STALL_RESEND_MS and AppSheet is NOT busy, press Sync again.
     Returns True only when the count reached 0."""
     status = sync_status_now(page)
     log(f"Sync status: {status}")
     waited = 0
-    last_count = status["unsynced"] if status is not None else None
+    last_count = status.get("unsynced") if status else None
     stalled_ms = 0
+    next_report_ms = 30000
     while waited < max_ms:
-        if status is not None and status["unsynced"] == 0:
+        if status is not None and status.get("unsynced") == 0:
             log("All changes are synced.")
             return True
         step = min(5000, max_ms - waited)
         pause(page, step)
         waited += step
         status = sync_status_now(page)
-        count = status["unsynced"] if status is not None else None
-        if count is not None and count == last_count:
+        count = status.get("unsynced") if status else None
+        busy = bool(status and status.get("busy"))
+        if busy:
+            stalled_ms = 0                      # AppSheet is working: just wait
+        elif count is not None and count == last_count:
             stalled_ms += step
             if stalled_ms >= SYNC_STALL_RESEND_MS:
                 log(f"Sync made no progress for {stalled_ms // 1000}s ({status}); pressing Sync again.")
@@ -257,11 +277,18 @@ def wait_for_sync(page, max_ms):
                 stalled_ms = 0
         else:
             stalled_ms = 0
-        last_count = count
+        if count is not None:
+            last_count = count
+        if waited >= next_report_ms:            # progress line every 30s, so the log shows what AppSheet says
+            next_report_ms += 30000
+            log(f"  ...still waiting ({waited // 1000}s): {status if status is not None else sync_panel_snapshot(page)}")
     log(f"Sync status after waiting {waited // 1000}s: {status}")
-    if status is not None and status["unsynced"] > 0:
-        log(f"WARNING: {status['unsynced']} change(s) were still not synced when the run ended.")
-    return status is not None and status["unsynced"] == 0
+    if status is None:
+        log(f"Last Sync panel text: {sync_panel_snapshot(page)}")
+    unsynced_now = status.get("unsynced") if status else None
+    if unsynced_now:
+        log(f"WARNING: {unsynced_now} change(s) were still not synced when the run ended.")
+    return unsynced_now == 0
 
 
 def try_sync_now(page):
