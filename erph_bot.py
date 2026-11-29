@@ -34,7 +34,7 @@ MY_TZ = ZoneInfo("Asia/Kuala_Lumpur")
 PLACEHOLDER_RE = re.compile(r"teacher.*select|guru.*pilih|pilih.*guru", re.I)
 STRONG_MATCH = 0.75   # word overlap that is trusted without asking AI
 OK_MATCH = 0.50       # word overlap accepted when AI is unavailable
-BOT_VERSION = "2026-11-18b"   # printed at the start of every run so you can tell which file is running
+BOT_VERSION = "2026-11-29a"   # printed at the start of every run so you can tell which file is running
 DEBUG_SCREENSHOTS = os.getenv("DEBUG_SCREENSHOTS", "").strip().lower() in ("1", "true", "yes")
 MAX_FAIL_STREAK = 2   # stop the run after this many failed rows in a row (avoids piling up junk records)
 SYNC_STALL_RESEND_MS = 30000   # if the unsynced count does not drop for this long, press Sync again
@@ -205,16 +205,21 @@ def page_header(page):
 
 
 def read_sync_status(page):
-    """Read AppSheet's own 'Sync status' panel, e.g. {'unsynced': 1, 'last': '9 minutes ago'}. None if not shown."""
+    """Read AppSheet's own 'Sync status' panel, e.g. {'unsynced': 1, 'last': '9 minutes ago'}.
+    When nothing is waiting, AppSheet shows 'Sync complete' and NO 'Unsynced changes' line: that means 0.
+    While it is busy ('Syncing...') there is no count either, so None is returned and the caller keeps waiting."""
     try:
         text = page.locator("body").inner_text(timeout=3000)
     except Exception:
         return None
-    unsynced = re.search(r"Unsynced changes:\s*(\d+)", text)
-    if not unsynced:
-        return None
     last = re.search(r"Last sync:\s*([^\n]+)", text)
-    return {"unsynced": int(unsynced.group(1)), "last": last.group(1).strip() if last else "?"}
+    last = last.group(1).strip() if last else "?"
+    unsynced = re.search(r"Unsynced changes:\s*(\d+)", text)
+    if unsynced:
+        return {"unsynced": int(unsynced.group(1)), "last": last}
+    if re.search(r"Sync complete", text, re.I):
+        return {"unsynced": 0, "last": last}
+    return None
 
 
 def sync_status_now(page):
@@ -270,6 +275,22 @@ def try_sync_now(page):
     except Exception:
         pass
     return False
+
+
+def close_sync_panel(page):
+    """AppSheet's 'Sync status' bottom sheet stays open after Sync is pressed and greys out / blocks the
+    page behind it. Close it (Escape first, then a click on the grey area). Never raises."""
+    try:
+        sheet = page.get_by_text("Sync status", exact=True).first
+        if not (sheet.count() and sheet.is_visible()):
+            return
+        page.keyboard.press("Escape")
+        pause(page, 400)
+        if sheet.is_visible():
+            page.mouse.click(60, 200)   # the grey area outside the sheet
+            pause(page, 400)
+    except Exception:
+        pass
 
 
 def save_screenshot(page, name):
@@ -592,8 +613,29 @@ def go_to_teacher_page(page):
 
 
 def click_add(page):
+    """Press 'Add' on the teacher page. The teacher page is a long list (blank rows first, the M-weeks at
+    the very bottom), so the Add button may only be on screen after scrolling. Try as-is, then the bottom,
+    then the top."""
     button = page.get_by_role("button", name="Add", exact=True).first
-    button.wait_for(state="visible", timeout=15000)
+    already_visible = False
+    try:
+        already_visible = button.count() > 0 and button.is_visible()
+    except Exception:
+        pass
+    if not already_visible:
+        for mode, wait_ms in (("bottom", 9000), ("top", 6000)):
+            scroll_lists(page, mode)
+            pause(page, 600)
+            try:
+                button.wait_for(state="visible", timeout=wait_ms)
+                break
+            except PlaywrightTimeoutError:
+                continue
+        else:
+            save_screenshot(page, "add_button_missing")
+            raise RuntimeError(
+                f"The Add button was not found on the teacher page. Buttons on screen: {visible_button_names(page)}"
+            )
     click_fast(button)
     if not wait_for_create_rph_form(page, timeout=15000):
         raise RuntimeError("Create RPH form did not appear after clicking Add.")
@@ -952,8 +994,9 @@ def select_time_option(page, testid, time_value, start_time_value=None):
 # Week list handling.
 # The "week" is the ACADEMIC week written in the Lessons sheet (e.g. M12). It has nothing to do with the
 # calendar date in the Timetable, so any date can be filed under any academic week.
-# The teacher page lists every week (M41, M40 ... M1) and only draws the rows near the visible part, so an
-# older week such as M12 must be scrolled into view before it can be clicked.
+# The teacher page lists every week and only draws the rows near the visible part. The list is sorted with
+# BLANK rows first, so the M-weeks sit at the very bottom: the list must be scrolled (bottom first) before
+# a week such as M43 or M12 can be found and clicked.
 # ---------------------------------------------------------------------------
 BUTTON_SELECTOR = "button:visible, [role='button']:visible"
 ANY_WEEK_RE = re.compile(r"^\s*M\d+(?!\w)", re.I)
@@ -968,7 +1011,7 @@ _SCROLL_JS = """
     const box = el.getBoundingClientRect();
     if (box.width < 50 || box.height < 50) continue;
     const before = el.scrollTop;
-    el.scrollTop = mode === 'top' ? 0 : before + Math.max(300, el.clientHeight * 0.8);
+    el.scrollTop = mode === 'top' ? 0 : mode === 'bottom' ? el.scrollHeight : before + Math.max(300, el.clientHeight * 0.8);
     if (el.scrollTop !== before) moved++;
   }
   return moved;
@@ -999,15 +1042,16 @@ def week_buttons(page, pattern):
 
 
 FORWARD_RE = re.compile(r"arrow|next|continue|open", re.I)   # exactly what the original bot pressed after saving
-OPEN_FILE_RE = re.compile(r"open file", re.I)
+# Never press the 'Open File (LINK)' buttons inside the list, nor the MINGGU column header (that one only sorts).
+SKIP_EXPAND_RE = re.compile(r"open file|^\s*MINGGU", re.I)
 
 
 def expand_week_list(page):
-    """The weeks list stays hidden until the 'arrow' button beside MINGGU is pressed. This is the same
-    click the original bot made after saving (first button matching arrow|next|continue|open), except
-    that the 'Open File (LINK)' buttons inside the list are never chosen."""
+    """The weeks list can stay hidden until an 'arrow' button is pressed. This is the same click the
+    original bot made after saving (first button matching arrow|next|continue|open), except that the
+    'Open File (LINK)' buttons and the MINGGU column header (a sort toggle) are never chosen."""
     try:
-        button = page.get_by_role("button", name=FORWARD_RE).filter(has_not_text=OPEN_FILE_RE).first
+        button = page.get_by_role("button", name=FORWARD_RE).filter(has_not_text=SKIP_EXPAND_RE).first
         if button.count() and button.is_visible():
             label = clean(button.inner_text(timeout=1000) or button.get_attribute("aria-label") or "")
             click_fast(button)
@@ -1031,11 +1075,14 @@ def week_names_summary(page):
 
 
 def wait_for_week_list(page, timeout=12000):
-    """Wait until at least one week button shows. If the list is still collapsed after a moment,
-    press the 'arrow' beside MINGGU once to expand it (only when no week is visible, so it never collapses it)."""
+    """Wait until at least one week button shows. The M-weeks are at the very bottom of the list, so the
+    list is scrolled to the bottom early. If it is still empty after a moment, press the 'arrow' once
+    (never the MINGGU header), and later press Sync once (then close its panel, which would otherwise
+    cover the page)."""
     start = now_seconds()
     deadline = start + timeout / 1000
-    expanded = False
+    scrolled = False
+    tried_expand = False
     synced = False
     while now_seconds() < deadline:
         try:
@@ -1044,19 +1091,29 @@ def wait_for_week_list(page, timeout=12000):
         except Exception:
             pass
         elapsed = now_seconds() - start
-        if not expanded and elapsed > 1.5:
-            expanded = expand_week_list(page)
+        if not scrolled and elapsed > 1.0:
+            scrolled = True
+            scroll_lists(page, "bottom")
+            pause(page, 700)
             continue
-        if expanded and not synced and elapsed > timeout / 1000 * 0.6:
+        if not tried_expand and elapsed > 2.5:
+            tried_expand = True
+            expand_week_list(page)
+            continue
+        if tried_expand and not synced and elapsed > timeout / 1000 * 0.6:
             synced = True          # the list can stay empty until AppSheet has synced the new week
-            try_sync_now(page)
-            pause(page, 1500)
+            if try_sync_now(page):
+                pause(page, 1500)
+                close_sync_panel(page)
+            scroll_lists(page, "bottom")
+            pause(page, 700)
+            continue
         pause(page, 300)
     return False
 
 
 def scroll_lists(page, mode):
-    """Scroll every scrollable panel on screen ('top' or 'down'). Returns how many actually moved."""
+    """Scroll every scrollable panel on screen ('top', 'bottom' or 'down'). Returns how many actually moved."""
     try:
         return int(page.evaluate(_SCROLL_JS, mode) or 0)
     except Exception:
@@ -1064,7 +1121,9 @@ def scroll_lists(page, mode):
 
 
 def find_week_button(page, week_value, max_scrolls=40):
-    """Return the visible button for this academic week, scrolling the list as needed. None if not found."""
+    """Return the visible button for this academic week, scrolling the list as needed. None if not found.
+    Blank rows can fill the top of the list, so the very bottom is tried first, then the top, then a
+    step-by-step scroll. The search only stops when the list truly stops moving."""
     pattern = week_pattern(week_value)
     matches = week_buttons(page, pattern)
 
@@ -1082,11 +1141,12 @@ def find_week_button(page, week_value, max_scrolls=40):
     if found is not None:
         return found
 
-    scroll_lists(page, "top")
-    pause(page, 400)
-    found = current()
-    if found is not None:
-        return found
+    for mode in ("bottom", "top"):
+        scroll_lists(page, mode)
+        pause(page, 700)
+        found = current()
+        if found is not None:
+            return found
 
     last_signature, stagnant = None, 0
     for _ in range(max_scrolls):
@@ -1106,9 +1166,12 @@ def find_week_button(page, week_value, max_scrolls=40):
         except Exception:
             texts = []
         signature = (len(texts), texts[0] if texts else "", texts[-1] if texts else "")
-        stagnant = stagnant + 1 if signature == last_signature else 0
+        if moved or signature != last_signature:   # still scrolling or changing = not at the end yet
+            stagnant = 0
+        else:
+            stagnant += 1
         last_signature = signature
-        if stagnant >= 4:  # the list stopped changing: we reached the end
+        if stagnant >= 4:  # the list stopped moving and changing: we reached the end
             break
     return None
 
@@ -1462,6 +1525,7 @@ def main():
     if not jobs:
         return
     failed = 0
+    done_count = 0
     sync_failed = False
     log(f"Bot version {BOT_VERSION} | max sync wait {CI_EXTRA_SYNC_MS // 1000}s | debug screenshots {'ON' if DEBUG_SCREENSHOTS else 'OFF'}")
     _key, _model, _url = ai_settings()
@@ -1523,11 +1587,13 @@ def main():
                     if notes:
                         done_message += " | AUTO-PICKED: " + " ; ".join(notes)
                     update_timetable_status(slot_id, STATUS_DONE, done_message)
+                    done_count += 1
                     fail_streak = 0
                     pause(page, 800)
                 except Exception as error:
                     message = clean(str(error))
                     log(f"FAILED SlotID={slot_id}: {message}")
+                    log(f"PAGE: {page_header(page)} | BUTTONS: {visible_button_names(page)}")
                     failed += 1
                     fail_streak += 1
                     save_screenshot(page, f"failed_{slot_id}")
@@ -1548,18 +1614,21 @@ def main():
 
             # Placed outside the 'for' loop: runs once all rows are processed
             log("=" * 72)
-            log("All entries filled! Allowing 5s initial buffer for AppSheet sync...")
-            pause(page, 5000)
-            if IS_CI:
-                try_sync_now(page)
-                save_screenshot(page, "final_state")  # shows what the app looked like at the end
-                if CI_EXTRA_SYNC_MS > 0:               # SYNC_WAIT_SECONDS=0 skips this wait
-                    if not wait_for_sync(page, CI_EXTRA_SYNC_MS):
-                        sync_failed = True
-                        save_screenshot(page, "sync_failed_state")
-                        log("ERROR: AppSheet did not finish syncing. Some entries may be missing on the site.")
+            if done_count == 0:
+                log("No row was filled successfully; skipping the final sync wait.")
             else:
-                input("Browser is kept open for syncing. Verify data, then press ENTER to close Chrome...")
+                log(f"{done_count} row(s) filled. Allowing 5s initial buffer for AppSheet sync...")
+                pause(page, 5000)
+                if IS_CI:
+                    try_sync_now(page)
+                    save_screenshot(page, "final_state")  # shows what the app looked like at the end
+                    if CI_EXTRA_SYNC_MS > 0:               # SYNC_WAIT_SECONDS=0 skips this wait
+                        if not wait_for_sync(page, CI_EXTRA_SYNC_MS):
+                            sync_failed = True
+                            save_screenshot(page, "sync_failed_state")
+                            log("ERROR: AppSheet did not finish syncing. Some entries may be missing on the site.")
+                else:
+                    input("Browser is kept open for syncing. Verify data, then press ENTER to close Chrome...")
             if failed:
                 log(f"{failed} row(s) FAILED. See the Message column in Timetable.")
             if failed or sync_failed:
